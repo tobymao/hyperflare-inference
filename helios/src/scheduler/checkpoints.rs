@@ -1850,7 +1850,7 @@ mod tests {
         let mut scheduler = super::super::tests::scheduler(2, 256, 8);
         let mut graphs = super::super::tests::duration_graphs(2);
         for &tokens in caps {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 confidence_width: 0,
                 draft_tokens: 0,
@@ -1962,7 +1962,7 @@ mod tests {
 
     /// Scored prefill and one mixed shape, which the shared duration fixture lacks.
     fn extra_graphs() -> Vec<crate::execution::GraphDescriptor> {
-        let graph = |kind, batch, tokens, prefill| crate::execution::GraphDescriptor { output_bindings: vec![],
+        let graph = |kind, batch, tokens, prefill| crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             draft_tokens: 0,
@@ -2872,7 +2872,7 @@ mod tests {
         let mut scheduler = super::super::tests::scheduler(1, 128, 16);
         let mut graphs = super::super::tests::duration_graphs(1);
         for tokens in [256, 512] {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 confidence_width: 0,
                 draft_tokens: 0,
@@ -3596,7 +3596,7 @@ mod tests {
         scheduler.prefill_graphs(&prefill_caps).unwrap();
         let mut graphs = super::super::tests::duration_graphs(1);
         for cap in [10_240usize, 16_384] {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 confidence_width: 0,
                 draft_tokens: 0,
@@ -4030,7 +4030,7 @@ mod tests {
                 g.estimated_duration_ns = 10_000;
             }
         }
-        mixed_graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        mixed_graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             draft_tokens: 0,
@@ -4207,7 +4207,7 @@ mod tests {
                 _ => 10_000,
             };
         }
-        mixed_graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        mixed_graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             draft_tokens: 0,
@@ -4435,7 +4435,7 @@ mod tests {
                 _ => 10_000,
             };
         }
-        preempt_graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+        preempt_graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
             tuned_bindings: vec![],
             confidence_width: 0,
             draft_tokens: 0,
@@ -5126,7 +5126,7 @@ mod tests {
         let mut graphs = super::super::tests::duration_graphs(4);
         graphs.retain(|g| g.kind != GraphKind::Prefill || caps.contains(&g.token_capacity));
         for cap in [16_384usize] {
-            graphs.push(crate::execution::GraphDescriptor { output_bindings: vec![],
+            graphs.push(crate::execution::GraphDescriptor { grammar_delivery: false, output_bindings: vec![],
                 tuned_bindings: vec![],
                 confidence_width: 0,
                 draft_tokens: 0,
