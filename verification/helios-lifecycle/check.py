@@ -1247,7 +1247,7 @@ def main():
                         "                        || live.preempted()\n"
                         "                        || matches!(live.phase, RequestPhase::Finishing);",
                         "                    let skip_clear = false;",
-                        "preempted one-shot mask request must not schedule a grammar park",
+                        "preempted one-shot mask request must not schedule a one-shot park",
                     ),
                 ],
             )

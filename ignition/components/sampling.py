@@ -18,7 +18,12 @@ import torch
 import triton
 import triton.language as tl
 
-from .completion import CompletionOutputs, completion_record_capacity
+from .completion import (
+    CompletionOutputs,
+    EMITTED_COUNT_FIELD,
+    TOKEN_FIELD,
+    completion_record_capacity,
+)
 from .logprobs import PreparedLogprobs
 from .capacity import MAX_CONCURRENCY
 from .flashinfer_sampling import (
@@ -369,6 +374,8 @@ def _record_single_token_grammar_commit(
     Slots, Epochs, Live, Generation, Records, Frame, Sequence,
     LastCommitSeq, LastEmittedCount, LastEmittedTokens,
     CAPACITY: tl.constexpr, RECORD_FIELDS: tl.constexpr, COMMIT_CAP: tl.constexpr, BLOCK_T: tl.constexpr,
+    EMITTED_COUNT_OFFSET: tl.constexpr = EMITTED_COUNT_FIELD,
+    TOKEN_OFFSET: tl.constexpr = TOKEN_FIELD,
 ):
     row = tl.program_id(0)
     if row < tl.load(Live):
@@ -377,8 +384,8 @@ def _record_single_token_grammar_commit(
         valid = (slot >= 0) & (slot < CAPACITY)
         valid &= tl.load(Generation + slot, valid, other=-1).to(tl.int64) == epoch
         rec_base = (tl.load(Frame).to(tl.int64) * CAPACITY + slot) * RECORD_FIELDS
-        emitted_cnt = tl.load(Records + rec_base + 8, valid, other=0)
-        token = tl.load(Records + rec_base + 16, valid, other=-1)
+        emitted_cnt = tl.load(Records + rec_base + EMITTED_COUNT_OFFSET, valid, other=0)
+        token = tl.load(Records + rec_base + TOKEN_OFFSET, valid, other=-1)
         if valid & (emitted_cnt > 0) & (token >= 0):
             tl.store(LastCommitSeq + slot, tl.load(Sequence).to(tl.int64))
             tl.store(LastEmittedCount + slot, tl.full((), 1, tl.int32))

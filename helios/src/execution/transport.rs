@@ -367,6 +367,8 @@ pub struct ExecutionTiming {
     pub gpu_ns: [Option<u64>; 16],
     /// Per-table minima of the readiness-through-barrier and barrier-only intervals.
     pub readiness: Option<ReadinessIntervals>,
+    /// Maximum grammar readiness wait interval observed across participating ranks.
+    pub grammar_wait_ns: Option<u64>,
     /// Host interval from dispatch through observation of every rank's completion.
     /// Includes input staging, coordination, device queueing and completion delivery.
     pub wall_ns: u64,
@@ -375,21 +377,115 @@ pub struct ExecutionTiming {
 }
 
 impl ExecutionTiming {
+    pub fn readiness_wait_ns(&self) -> u64 {
+        self.readiness
+            .map_or(0, |intervals| intervals.wait_ns())
+            .saturating_add(self.grammar_wait_ns.unwrap_or(0))
+    }
+
     pub(crate) fn merge_rank(&mut self, rank: usize, peer: Self) -> Result<()> {
         self.gpu_ns[rank] = peer.gpu_ns[0];
         match (&mut self.readiness, peer.readiness) {
-            (Some(local), Some(remote)) => local.merge(remote),
-            (Some(local), None) if local.len == 0 => Ok(()),
-            (None, Some(remote)) if remote.len == 0 => {
-                self.readiness = Some(remote);
-                Ok(())
+            (Some(local), Some(remote)) => local.merge(remote)?,
+            (None, None) => {}
+            _ => {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    "rank readiness timestamp bindings differ",
+                ));
             }
-            (None, None) => Ok(()),
-            _ => Err(Error::execution(
-                ExecutionError::Completion,
-                "rank readiness timestamp bindings differ",
-            )),
         }
+        self.grammar_wait_ns = match (self.grammar_wait_ns, peer.grammar_wait_ns) {
+            (Some(local), Some(remote)) => Some(local.max(remote)),
+            (Some(wait), None) | (None, Some(wait)) => Some(wait),
+            (None, None) => None,
+        };
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReadinessReadbackPlan {
+    engram_tables: usize,
+    legacy_engram: bool,
+    grammar_interval: Option<usize>,
+}
+
+impl ReadinessReadbackPlan {
+    fn for_graph(
+        graph_kind: GraphKind,
+        graph_grammar_delivery: bool,
+        engram_tables: usize,
+        has_manifest_grammar_delivery: bool,
+        manifest_grammar_interval: Option<usize>,
+    ) -> Self {
+        let consumes_engram = crate::engram::consumes(graph_kind);
+        let active_engram_tables = if consumes_engram { engram_tables } else { 0 };
+        let legacy_engram =
+            consumes_engram && engram_tables == 0 && !has_manifest_grammar_delivery;
+        let grammar_interval = graph_grammar_delivery
+            .then_some(manifest_grammar_interval)
+            .flatten();
+        Self {
+            engram_tables: active_engram_tables,
+            legacy_engram,
+            grammar_interval,
+        }
+    }
+
+    fn downloads_readiness(&self) -> bool {
+        self.engram_tables > 0 || self.legacy_engram || self.grammar_interval.is_some()
+    }
+
+    fn decode(
+        &self,
+        bytes: Option<&[u8]>,
+        elapsed_ns: u64,
+    ) -> Result<(Option<ReadinessIntervals>, Option<u64>)> {
+        if !self.downloads_readiness() {
+            return Ok((None, None));
+        }
+        let Some(bytes) = bytes else {
+            return Ok((None, None));
+        };
+        let readiness = if self.engram_tables > 0 {
+            let engram_bytes = self.engram_tables * 24;
+            if engram_bytes > bytes.len() {
+                return Err(Error::execution(
+                    ExecutionError::Completion,
+                    "embedding readiness intervals exceed readiness_timestamps extent",
+                ));
+            }
+            Some(ReadinessIntervals::decode(&bytes[..engram_bytes])?)
+        } else if self.legacy_engram {
+            Some(ReadinessIntervals::decode(bytes)?)
+        } else {
+            None
+        };
+        let grammar_wait_ns = match self.grammar_interval {
+            Some(idx) => {
+                let start = idx * 24;
+                let end = start + 24;
+                if end > bytes.len() {
+                    return Err(Error::execution(
+                        ExecutionError::Completion,
+                        "grammar readiness interval exceeds readiness_timestamps extent",
+                    ));
+                }
+                Some(ReadinessIntervals::decode_single_wait_ns(&bytes[start..end])?)
+            }
+            None => None,
+        };
+        let total_wait = readiness
+            .map_or(0, |sample| sample.wait_ns())
+            .saturating_add(grammar_wait_ns.unwrap_or(0));
+        if total_wait > elapsed_ns {
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "readiness delay exceeds its enclosing CUDA interval",
+            ));
+        }
+        Ok((readiness, grammar_wait_ns))
     }
 }
 
@@ -1538,17 +1634,18 @@ impl GraphExecutor {
                         )?;
                     }
                 }
-                let grammar_readiness = graph.grammar_delivery
-                    && self
-                        .manifest
+                let engram_tables = self.manifest.engram.as_ref().map_or(0, |b| b.events.len());
+                let readiness_plan = ReadinessReadbackPlan::for_graph(
+                    graph.kind,
+                    graph.grammar_delivery,
+                    engram_tables,
+                    self.manifest.grammar_delivery.is_some(),
+                    self.manifest
                         .grammar_delivery
                         .as_ref()
-                        .and_then(|b| b.controller.descriptor().readiness_interval)
-                        .is_some();
-                if (crate::engram::consumes(graph.kind)
-                    && (resources.engram.is_some() || self.manifest.grammar_delivery.is_none()))
-                    || grammar_readiness
-                {
+                        .and_then(|b| b.controller.descriptor().readiness_interval),
+                );
+                if readiness_plan.downloads_readiness() {
                     if let Some(readback) = &frame.readiness {
                         let buffer = self.manifest.buffer("readiness_timestamps")?;
                         downloads.push_readback(
@@ -1753,65 +1850,29 @@ impl GraphExecutor {
         }
         let graph_desc = &self.manifest.graphs[pending.graph_index];
         let engram_tables = self.manifest.engram.as_ref().map_or(0, |b| b.events.len());
-        let engram_readiness = engram_tables > 0 && crate::engram::consumes(graph_desc.kind);
-        let grammar_interval = if graph_desc.grammar_delivery {
+        let readiness_plan = ReadinessReadbackPlan::for_graph(
+            graph_desc.kind,
+            graph_desc.grammar_delivery,
+            engram_tables,
+            self.manifest.grammar_delivery.is_some(),
             self.manifest
                 .grammar_delivery
                 .as_ref()
-                .and_then(|b| b.controller.descriptor().readiness_interval)
-        } else {
-            None
-        };
-        let readiness = if engram_readiness || grammar_interval.is_some() {
-            frame.readiness.as_ref().map(|readback| {
-                // SAFETY: The frame's transfer event completed before decoding its retained readback.
-                let bytes = unsafe { readback.bytes() };
-                let grammar_wait = match grammar_interval {
-                    Some(idx) => {
-                        let start = idx * 24;
-                        let end = start + 24;
-                        if end > bytes.len() {
-                            return Err(Error::execution(
-                                ExecutionError::Completion,
-                                "grammar readiness interval exceeds readiness_timestamps extent",
-                            ));
-                        }
-                        ReadinessIntervals::decode_grammar_only(&bytes[start..end])?
-                            .grammar_wait_ns()
-                    }
-                    None => 0,
-                };
-                if engram_readiness {
-                    let engram_bytes = engram_tables * 24;
-                    if engram_bytes > bytes.len() {
-                        return Err(Error::execution(
-                            ExecutionError::Completion,
-                            "embedding readiness intervals exceed readiness_timestamps extent",
-                        ));
-                    }
-                    Ok(ReadinessIntervals::decode(&bytes[..engram_bytes])?
-                        .with_grammar_wait(grammar_wait))
-                } else {
-                    Ok(ReadinessIntervals::default().with_grammar_wait(grammar_wait))
+                .and_then(|b| b.controller.descriptor().readiness_interval),
+        );
+        // SAFETY: The frame's transfer event completed before decoding its retained readback.
+        let readiness_bytes = frame
+            .readiness
+            .as_ref()
+            .map(|readback| unsafe { readback.bytes() });
+        let (readiness, grammar_wait_ns) =
+            match readiness_plan.decode(readiness_bytes, elapsed_ns) {
+                Ok(values) => values,
+                Err(error) => {
+                    self.poison = Some(error.clone());
+                    return Err(error);
                 }
-            }).transpose()
-        } else if crate::engram::consumes(graph_desc.kind) && engram_tables == 0 {
-            frame.readiness.as_ref().map(|readback| {
-                // Retain backward compatibility with synthetic tests providing readiness_timestamps without engram::Binding.
-                ReadinessIntervals::decode(unsafe { readback.bytes() })
-            }).transpose()
-        } else {
-            Ok(None)
-        };
-        let readiness = match readiness {
-            Ok(value) if value.is_none_or(|sample| sample.wait_ns() <= elapsed_ns) => value,
-            value => {
-                let error = value.err().unwrap_or_else(|| Error::execution(ExecutionError::Completion,
-                    "readiness delay exceeds its enclosing CUDA interval"));
-                self.poison = Some(error.clone());
-                return Err(error);
-            }
-        };
+            };
         let speculative_survival = if reads_speculative_survival(&self.manifest.graphs[pending.graph_index]) {
             frame.survival.as_ref().map(|readback| {
                 let mut rows = vec![vec![-1.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
@@ -1835,6 +1896,7 @@ impl GraphExecutor {
             graph_index: pending.graph_index,
             timing: ExecutionTiming {
                 readiness,
+                grammar_wait_ns,
                 gpu_ns: [
                     Some(elapsed_ns),
                     None,
@@ -2919,6 +2981,71 @@ mod confidence_tests {
         assert!(err.contains("gpu control timeout"), "{err}");
         assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
         assert!(poison.is_some());
+    }
+
+    #[test]
+    fn non_grammar_mixed_graph_skips_readiness_decode_when_core_has_grammar_interval_without_engram() {
+        let plan = ReadinessReadbackPlan::for_graph(
+            GraphKind::Mixed,
+            false,
+            0,
+            true,
+            Some(0),
+        );
+        assert!(!plan.downloads_readiness());
+
+        // Undownloaded zeroed frame parity must not fail decode or poison the executor.
+        let zeroed = [0u8; 24];
+        assert_eq!(plan.decode(Some(&zeroed), 1_000).unwrap(), (None, None));
+
+        // Stale grammar timestamps left on a reused frame parity must not be decoded as embedding wait.
+        let stale: Vec<u8> = [100u64, 9_000, 9_100]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        assert_eq!(plan.decode(Some(&stale), 1_000).unwrap(), (None, None));
+
+        // Participating grammar_delivery graph decodes only grammar_wait_ns (no empty ReadinessIntervals).
+        let active = ReadinessReadbackPlan::for_graph(
+            GraphKind::Speculative,
+            true,
+            0,
+            true,
+            Some(0),
+        );
+        assert!(active.downloads_readiness());
+        let valid: Vec<u8> = [500u64, 535, 540]
+            .into_iter()
+            .flat_map(u64::to_ne_bytes)
+            .collect();
+        assert_eq!(active.decode(Some(&valid), 1_000).unwrap(), (None, Some(35)));
+    }
+
+    #[test]
+    fn execution_timing_merge_rank_combines_grammar_wait_independently_of_embedding_readiness() {
+        let mut rank0 = ExecutionTiming {
+            readiness: None,
+            grammar_wait_ns: Some(40),
+            ..Default::default()
+        };
+        let rank1 = ExecutionTiming {
+            readiness: None,
+            grammar_wait_ns: None,
+            ..Default::default()
+        };
+        rank0.merge_rank(1, rank1).unwrap();
+        assert_eq!(rank0.readiness, None);
+        assert_eq!(rank0.grammar_wait_ns, Some(40));
+        assert_eq!(rank0.readiness_wait_ns(), 40);
+
+        let rank2 = ExecutionTiming {
+            readiness: None,
+            grammar_wait_ns: Some(65),
+            ..Default::default()
+        };
+        rank0.merge_rank(2, rank2).unwrap();
+        assert_eq!(rank0.grammar_wait_ns, Some(65));
+        assert_eq!(rank0.readiness_wait_ns(), 65);
     }
 
     #[test]

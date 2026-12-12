@@ -1660,8 +1660,7 @@ impl RequestScheduler {
         else {
             return;
         };
-        let work =
-            gpu_ns.saturating_sub(timing.readiness.map_or(0, |readiness| readiness.wait_ns()));
+        let work = gpu_ns.saturating_sub(timing.readiness_wait_ns());
         for (row, lane) in step.lanes.iter().enumerate() {
             if step.lane_kind(row).is_prefill() || useful[lane.request.slot as usize] == 0 {
                 continue;
@@ -1832,6 +1831,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             },
         );
     }
@@ -2225,6 +2225,7 @@ mod tests {
                 wall_ns: 1_000_000,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             },
         );
         scheduler
@@ -2382,6 +2383,7 @@ mod tests {
                 wall_ns: 1_000_000,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             },
         );
         partial_scheduler

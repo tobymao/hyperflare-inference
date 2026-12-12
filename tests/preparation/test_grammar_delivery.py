@@ -85,6 +85,7 @@ def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity()
             "submission_sequence": torch.zeros((1,), dtype=torch.int64),
             "completion_records": torch.zeros((2, 4, 24), dtype=torch.int64),
             "prefill_row": torch.zeros((1,), dtype=torch.int32),
+            "prompt_target_tokens": torch.zeros((64,), dtype=torch.int64),
             "grammar_proposal_mailbox": torch.zeros((mailbox_words(4, 8),), dtype=torch.int64),
             "grammar_row_mask_index": torch.full((16,), -1, dtype=torch.int32),
             "grammar_masks": torch.full((16, 4), -1, dtype=torch.int32),
@@ -111,13 +112,14 @@ def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity()
     empty_trace = CapturedGrammarTrace(frozenset(), frozenset(), frozenset())
     good_trace = CapturedGrammarTrace(frozenset({mb_ptr}), frozenset({ev_handle}), frozenset({(mb_ptr, ev_handle)}))
 
-    # Auto-promotion: speculative + prefill graphs that published->waited are promoted to grammar_delivery=True;
-    # mixed + init graphs without waits remain grammar_delivery=False.
+    # Auto-promotion: prefill, scored_prefill, and speculative graphs that published->waited
+    # are promoted to grammar_delivery=True; mixed + init graphs without waits remain False.
     pe = PreparedExecution(
         device=0,
         max_active=4,
         graphs={
             "prefill64": graph_with(good_trace),
+            "scored_prefill64": graph_with(good_trace),
             "speculative1x8": graph_with(good_trace),
             "mixed2x1p64": graph_with(empty_trace),
             "init4": graph_with(empty_trace),
@@ -125,6 +127,9 @@ def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity()
         buffers=bufs,
         signatures={
             "prefill64": GraphSignature("prefill", 1, 64),
+            "scored_prefill64": GraphSignature(
+                "scored_prefill", 1, 64, inputs=("prompt_target_tokens",)
+            ),
             "speculative1x8": GraphSignature("speculative", 1, 8),
             "mixed2x1p64": GraphSignature(
                 "mixed", 2, 1, inputs=("prefill_row",), prefill_capacity=64, speculation_enabled=False
@@ -135,6 +140,7 @@ def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity()
         grammar_delivery=spec,
     )
     assert pe.signatures["prefill64"].grammar_delivery is True
+    assert pe.signatures["scored_prefill64"].grammar_delivery is True
     assert pe.signatures["speculative1x8"].grammar_delivery is True
     assert pe.signatures["mixed2x1p64"].grammar_delivery is False
     assert pe.signatures["init4"].grammar_delivery is False

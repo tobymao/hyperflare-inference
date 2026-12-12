@@ -1573,28 +1573,21 @@ impl RequestScheduler {
             || probe_requires_feedback
     }
 
-    pub(super) fn uses_async_grammar(
-        &self,
-        request: &LiveRequest,
-        geometry: (GraphKind, usize, usize, usize, usize, usize),
-    ) -> bool {
-        request.grammar_constrained
-            && request.async_grammar
-            && self.capabilities.async_grammar_graphs.contains(&geometry)
-    }
-
     pub(super) fn requires_sync_grammar(
         &self,
         request: &LiveRequest,
         geometry: (GraphKind, usize, usize, usize, usize, usize),
     ) -> bool {
-        request.grammar_constrained && !self.uses_async_grammar(request, geometry)
+        request.grammar_constrained
+            && !(request.async_grammar
+                && self.capabilities.async_grammar_graphs.contains(&geometry))
     }
 
-    pub(super) fn speculative_uses_async_grammar(
+    pub(super) fn has_async_grammar_graph(
         &self,
         request: &LiveRequest,
-        width: usize,
+        kind: GraphKind,
+        min_width: usize,
     ) -> bool {
         request.grammar_constrained
             && request.async_grammar
@@ -1602,23 +1595,17 @@ impl RequestScheduler {
                 .capabilities
                 .async_grammar_graphs
                 .iter()
-                .any(|&(kind, _, _, w, ..)| {
-                    matches!(kind, GraphKind::Speculative | GraphKind::Mixed) && w >= width
-                })
-    }
-
-    pub(super) fn decode_uses_async_grammar(&self, request: &LiveRequest) -> bool {
-        request.grammar_constrained
-            && request.async_grammar
-            && self
-                .capabilities
-                .async_grammar_graphs
-                .iter()
-                .any(|&(kind, ..)| {
-                    matches!(
-                        kind,
-                        GraphKind::Decode | GraphKind::Speculative | GraphKind::Mixed
-                    )
+                .any(|&(gkind, _, _, w, ..)| {
+                    w >= min_width
+                        && match kind {
+                            GraphKind::Speculative => {
+                                matches!(gkind, GraphKind::Speculative | GraphKind::Mixed)
+                            }
+                            GraphKind::Prefill => {
+                                matches!(gkind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                            }
+                            other => gkind == other,
+                        }
                 })
     }
 
@@ -3835,7 +3822,7 @@ impl RequestScheduler {
         let output = (request.max_new_tokens - request.generated_tokens) as usize;
         let output = output.saturating_sub(self.pending_ceiling(request));
         let proposal = if request.grammar_constrained
-            && !self.speculative_uses_async_grammar(request, width)
+            && !self.has_async_grammar_graph(request, GraphKind::Speculative, width)
         {
             1
         } else {

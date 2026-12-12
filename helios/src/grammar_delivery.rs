@@ -388,12 +388,366 @@ struct SlotEntry {
     error: Option<Error>,
 }
 
+struct ScratchLane {
+    slot: usize,
+    generation: u64,
+    row_offset: usize,
+    row_count: usize,
+    last_commit_seq: u64,
+    emitted_start: usize,
+    emitted_len: usize,
+    proposed_start: usize,
+    proposed_len: usize,
+}
+
+struct PlannedLane {
+    lane_idx: usize,
+    entry: SlotEntry,
+    compact_base: usize,
+    overflowed_dma: bool,
+}
+
+/// Reusable worker-owned buffers eliminating per-frame heap allocations on the
+/// readiness-critical `flare-grammar` path.
+#[derive(Default)]
+struct WorkerScratch {
+    lanes: Vec<ScratchLane>,
+    emitted: Vec<u32>,
+    proposed: Vec<u32>,
+    planned: Vec<PlannedLane>,
+    indices: Vec<i32>,
+}
+
+fn decode_mailbox_into_scratch(
+    words: &[i64],
+    request_capacity: usize,
+    max_packed_rows: usize,
+    commit_token_capacity: usize,
+    scratch: &mut WorkerScratch,
+) -> Result<usize> {
+    let required = mailbox_words(request_capacity, commit_token_capacity).ok_or_else(|| {
+        Error::execution(ExecutionError::Completion, "invalid grammar mailbox geometry")
+    })?;
+    if words.len() < required {
+        return Err(Error::execution(
+            ExecutionError::Completion,
+            "grammar proposal mailbox slice is shorter than its contract",
+        ));
+    }
+    let header = decode_mailbox_header(
+        words,
+        request_capacity,
+        max_packed_rows,
+        commit_token_capacity,
+    )
+    .ok_or_else(|| {
+        Error::execution(ExecutionError::Completion, "invalid grammar mailbox header")
+    })?;
+    scratch.lanes.clear();
+    scratch.emitted.clear();
+    scratch.proposed.clear();
+    for lane in 0..header.lane_count {
+        let Some(span) = decode_mailbox_lane_at(
+            words,
+            lane,
+            header,
+            request_capacity,
+            commit_token_capacity,
+        ) else {
+            continue;
+        };
+        let emitted_start = scratch.emitted.len();
+        for &raw in &words[span.emitted_start..span.emitted_start + span.emitted_count] {
+            if let Ok(tok) = u32::try_from(raw) {
+                scratch.emitted.push(tok);
+            }
+        }
+        let emitted_len = scratch.emitted.len() - emitted_start;
+        let proposed_start = scratch.proposed.len();
+        for &raw in &words[span.proposed_start..span.proposed_start + span.draft_count] {
+            if let Ok(tok) = u32::try_from(raw) {
+                scratch.proposed.push(tok);
+            } else {
+                // Invalid draft sentinel stops further speculation cleanly.
+                break;
+            }
+        }
+        let proposed_len = scratch.proposed.len() - proposed_start;
+        scratch.lanes.push(ScratchLane {
+            slot: span.slot,
+            generation: span.generation,
+            row_offset: span.row_offset,
+            row_count: span.row_count,
+            last_commit_seq: span.last_commit_seq,
+            emitted_start,
+            emitted_len,
+            proposed_start,
+            proposed_len,
+        });
+    }
+    Ok(header.packed_rows)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_one_lane(
+    item: &mut PlannedLane,
+    last_commit_seq: u64,
+    last_emitted: &[u32],
+    proposed: &[u32],
+    mask_slice: &mut [i32],
+    indices: &mut [i32],
+    effective_dma_rows: usize,
+    word_offset: usize,
+    mask_words: usize,
+) {
+    let count = indices.len();
+    indices.fill(-1);
+    if item.overflowed_dma {
+        item.entry.error.get_or_insert_with(|| {
+            Error::execution(
+                ExecutionError::Completion,
+                "constrained packed rows exceeded staged grammar DMA capacity",
+            )
+        });
+        if effective_dma_rows > 0 {
+            // Row 0 is reserved exclusively as an all-zero fail-closed fallback
+            // whenever any lane overflows `effective_dma_rows`.
+            indices.fill(0);
+        }
+        return;
+    }
+    if item.entry.error.is_some() {
+        mask_slice.fill(0);
+        for (r, slot_idx) in indices.iter_mut().enumerate() {
+            *slot_idx = (item.compact_base + r) as i32;
+        }
+        return;
+    }
+    if last_commit_seq > item.entry.applied_commit_seq {
+        if let Err(error) = item.entry.evaluator.advance_committed(last_emitted) {
+            item.entry.error = Some(error);
+            mask_slice.fill(0);
+            for (r, slot_idx) in indices.iter_mut().enumerate() {
+                *slot_idx = (item.compact_base + r) as i32;
+            }
+            return;
+        }
+        item.entry.applied_commit_seq = last_commit_seq;
+    }
+    match item.entry.evaluator.compute_speculative_masks(
+        proposed,
+        count,
+        word_offset,
+        mask_words,
+        mask_slice,
+    ) {
+        Ok(reachable) => {
+            let reachable = reachable.min(count);
+            let mut prev_slot: Option<(usize, i32)> = None;
+            let last_reachable_idx =
+                (reachable > 0).then(|| (item.compact_base + reachable - 1) as i32);
+            for (r, slot_idx) in indices.iter_mut().enumerate() {
+                if r >= reachable {
+                    // Unreachable rows after an illegal or EOS draft alias the last reachable
+                    // legal mask when row 0 succeeded (keeping target softmax finite for chain
+                    // verification), or stay zeroed (compact_base + 0) when reachable == 0
+                    // (stopped/error fail-closed).
+                    *slot_idx = last_reachable_idx.unwrap_or(item.compact_base as i32);
+                    continue;
+                }
+                let row_words = &mask_slice[r * mask_words..(r + 1) * mask_words];
+                if row_words.iter().all(|&w| w == -1) {
+                    // All vocabulary bits are permitted: skip device mask load.
+                    *slot_idx = -1;
+                    prev_slot = None;
+                } else if let Some((prev_r, prev_idx)) = prev_slot
+                    && row_words == &mask_slice[prev_r * mask_words..(prev_r + 1) * mask_words]
+                {
+                    // Alias identical adjacent compact masks for GPU L2 locality.
+                    *slot_idx = prev_idx;
+                } else {
+                    let idx = (item.compact_base + r) as i32;
+                    *slot_idx = idx;
+                    prev_slot = Some((r, idx));
+                }
+            }
+        }
+        Err(error) => {
+            item.entry.error = Some(error);
+            mask_slice.fill(0);
+            for (r, slot_idx) in indices.iter_mut().enumerate() {
+                *slot_idx = (item.compact_base + r) as i32;
+            }
+        }
+    }
+}
+
+fn evaluate_scratch_lanes(
+    scratch: &mut WorkerScratch,
+    slots: &mut [Option<SlotEntry>; REQUEST_LANES],
+    row_mask_index: &mut [i32],
+    compact_masks: &mut [i32],
+    dma_rows: usize,
+    word_offset: usize,
+    mask_words: usize,
+) {
+    row_mask_index.fill(-1);
+    scratch.planned.clear();
+
+    let effective_dma_rows = if mask_words == 0 {
+        0
+    } else {
+        dma_rows.min(compact_masks.len() / mask_words)
+    };
+
+    // Determine up front whether total matching rows exceed `effective_dma_rows`.
+    // When overflow occurs and `effective_dma_rows > 0`, row 0 is reserved exclusively
+    // as an all-zero fail-closed fallback so fitting peer lanes start at row 1 and
+    // cannot overwrite the fallback mask.
+    let mut seen_slots = 0u64;
+    let mut total_matching_rows = 0usize;
+    for lane in &scratch.lanes {
+        if lane.slot >= REQUEST_LANES || (seen_slots & (1u64 << lane.slot)) != 0 {
+            continue;
+        }
+        let matches = slots[lane.slot]
+            .as_ref()
+            .is_some_and(|entry| entry.generation == lane.generation);
+        if matches {
+            seen_slots |= 1u64 << lane.slot;
+            total_matching_rows = total_matching_rows.saturating_add(lane.row_count);
+        }
+    }
+
+    let reserve_zero_row = total_matching_rows > effective_dma_rows && effective_dma_rows > 0;
+    if reserve_zero_row {
+        compact_masks[..mask_words].fill(0);
+    }
+    let mut cursor = usize::from(reserve_zero_row);
+    let mut total_indices = 0usize;
+    for (lane_idx, lane) in scratch.lanes.iter().enumerate() {
+        let matches = slots
+            .get(lane.slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|entry| entry.generation == lane.generation);
+        if !matches {
+            continue;
+        }
+        let entry = slots[lane.slot].take().unwrap();
+        let fits = cursor
+            .checked_add(lane.row_count)
+            .is_some_and(|end| end <= effective_dma_rows);
+        let compact_base = if fits {
+            let base = cursor;
+            cursor += lane.row_count;
+            base
+        } else {
+            0
+        };
+        total_indices += lane.row_count;
+        scratch.planned.push(PlannedLane {
+            lane_idx,
+            entry,
+            compact_base,
+            overflowed_dma: !fits,
+        });
+    }
+
+    if scratch.planned.is_empty() {
+        return;
+    }
+
+    scratch.indices.clear();
+    scratch.indices.resize(total_indices, -1);
+
+    let lanes = &scratch.lanes;
+    let emitted_buf = &scratch.emitted;
+    let proposed_buf = &scratch.proposed;
+
+    if scratch.planned.len() == 1 {
+        let item = &mut scratch.planned[0];
+        let lane = &lanes[item.lane_idx];
+        let mask_slice = if item.overflowed_dma {
+            &mut compact_masks[0..0]
+        } else {
+            let start = item.compact_base * mask_words;
+            let end = (item.compact_base + lane.row_count) * mask_words;
+            &mut compact_masks[start..end]
+        };
+        process_one_lane(
+            item,
+            lane.last_commit_seq,
+            &emitted_buf[lane.emitted_start..lane.emitted_start + lane.emitted_len],
+            &proposed_buf[lane.proposed_start..lane.proposed_start + lane.proposed_len],
+            mask_slice,
+            &mut scratch.indices[..lane.row_count],
+            effective_dma_rows,
+            word_offset,
+            mask_words,
+        );
+    } else {
+        let mut rest_masks = compact_masks;
+        let mut consumed_masks = 0usize;
+        let mut rest_indices = scratch.indices.as_mut_slice();
+        rayon::scope(|scope| {
+            for item in &mut scratch.planned {
+                let lane = &lanes[item.lane_idx];
+                let (idx_slice, next_indices) = rest_indices.split_at_mut(lane.row_count);
+                rest_indices = next_indices;
+                let mask_slice = if item.overflowed_dma {
+                    &mut [][..]
+                } else {
+                    let gap = (item.compact_base - consumed_masks) * mask_words;
+                    let (_, after_gap) = rest_masks.split_at_mut(gap);
+                    let len = lane.row_count * mask_words;
+                    let (mine, tail) = after_gap.split_at_mut(len);
+                    rest_masks = tail;
+                    consumed_masks = item.compact_base + lane.row_count;
+                    mine
+                };
+                let last_commit_seq = lane.last_commit_seq;
+                let last_emitted =
+                    &emitted_buf[lane.emitted_start..lane.emitted_start + lane.emitted_len];
+                let proposed =
+                    &proposed_buf[lane.proposed_start..lane.proposed_start + lane.proposed_len];
+                scope.spawn(move |_| {
+                    process_one_lane(
+                        item,
+                        last_commit_seq,
+                        last_emitted,
+                        proposed,
+                        mask_slice,
+                        idx_slice,
+                        effective_dma_rows,
+                        word_offset,
+                        mask_words,
+                    );
+                });
+            }
+        });
+    }
+
+    let mut idx_cursor = 0usize;
+    for item in scratch.planned.drain(..) {
+        let lane = &scratch.lanes[item.lane_idx];
+        let end = idx_cursor + lane.row_count;
+        for (r, &idx) in scratch.indices[idx_cursor..end].iter().enumerate() {
+            if let Some(dst) = row_mask_index.get_mut(lane.row_offset + r) {
+                *dst = idx;
+            }
+        }
+        idx_cursor = end;
+        slots[lane.slot] = Some(item.entry);
+    }
+}
+
 /// Core pure frame-processing routine shared by the live worker thread and deterministic CPU tests.
 ///
 /// Advances each constrained lane's evaluator via depth-1 commit carryover when
 /// `last_commit_seq > applied_commit_seq`, computes conditional speculative bitmasks
 /// into compact staging rows, isolates per-slot evaluator errors by writing zero masks
 /// (triggering GPU `INVALID_DISTRIBUTION` on that lane only), and populates `row_mask_index`.
+#[cfg(test)]
 fn evaluate_frame_lanes(
     lanes: &[DecodedLane],
     slots: &mut [Option<SlotEntry>; REQUEST_LANES],
@@ -403,197 +757,33 @@ fn evaluate_frame_lanes(
     word_offset: usize,
     mask_words: usize,
 ) {
-    row_mask_index.fill(-1);
-
-    struct PlannedLane<'a> {
-        lane: &'a DecodedLane,
-        entry: SlotEntry,
-        compact_base: usize,
-        overflowed_dma: bool,
-    }
-
-    let mut planned: Vec<PlannedLane<'_>> = Vec::new();
-    let mut cursor = 0usize;
+    let mut scratch = WorkerScratch::default();
     for lane in lanes {
-        let matches = slots[lane.slot]
-            .as_ref()
-            .is_some_and(|entry| entry.generation == lane.generation);
-        if !matches {
-            continue;
-        }
-        let entry = slots[lane.slot].take().unwrap();
-        let fits = cursor
-            .checked_add(lane.row_count)
-            .is_some_and(|end| end <= dma_rows);
-        let compact_base = if fits {
-            let base = cursor;
-            cursor += lane.row_count;
-            base
-        } else {
-            0
-        };
-        planned.push(PlannedLane {
-            lane,
-            entry,
-            compact_base,
-            overflowed_dma: !fits,
+        let emitted_start = scratch.emitted.len();
+        scratch.emitted.extend_from_slice(&lane.last_emitted);
+        let proposed_start = scratch.proposed.len();
+        scratch.proposed.extend_from_slice(&lane.proposed);
+        scratch.lanes.push(ScratchLane {
+            slot: lane.slot,
+            generation: lane.generation,
+            row_offset: lane.row_offset,
+            row_count: lane.row_count,
+            last_commit_seq: lane.last_commit_seq,
+            emitted_start,
+            emitted_len: lane.last_emitted.len(),
+            proposed_start,
+            proposed_len: lane.proposed.len(),
         });
     }
-
-    if planned.is_empty() {
-        return;
-    }
-
-    // Reserve row 0 as an all-zero fail-closed fallback if any lane overflowed dma_rows.
-    let mut any_overflow = false;
-    for item in &planned {
-        if item.overflowed_dma {
-            any_overflow = true;
-            break;
-        }
-    }
-    if any_overflow && dma_rows > 0 && compact_masks.len() >= mask_words {
-        compact_masks[..mask_words].fill(0);
-    }
-
-    let process_one = |item: &mut PlannedLane<'_>, mask_slice: &mut [i32]| -> Vec<i32> {
-        let count = item.lane.row_count;
-        let mut indices = vec![-1i32; count];
-        if item.overflowed_dma {
-            item.entry.error.get_or_insert_with(|| {
-                Error::execution(
-                    ExecutionError::Completion,
-                    "constrained packed rows exceeded staged grammar DMA capacity",
-                )
-            });
-            if dma_rows > 0 {
-                indices.fill(0);
-            }
-            return indices;
-        }
-        if item.entry.error.is_some() {
-            mask_slice.fill(0);
-            for (r, slot_idx) in indices.iter_mut().enumerate() {
-                *slot_idx = (item.compact_base + r) as i32;
-            }
-            return indices;
-        }
-        if item.lane.last_commit_seq > item.entry.applied_commit_seq {
-            if let Err(error) = item.entry.evaluator.advance_committed(&item.lane.last_emitted) {
-                item.entry.error = Some(error);
-                mask_slice.fill(0);
-                for (r, slot_idx) in indices.iter_mut().enumerate() {
-                    *slot_idx = (item.compact_base + r) as i32;
-                }
-                return indices;
-            }
-            item.entry.applied_commit_seq = item.lane.last_commit_seq;
-        }
-        match item.entry.evaluator.compute_speculative_masks(
-            &item.lane.proposed,
-            count,
-            word_offset,
-            mask_words,
-            mask_slice,
-        ) {
-            Ok(reachable) => {
-                let reachable = reachable.min(count);
-                let mut prev_slot: Option<(usize, i32)> = None;
-                let last_reachable_idx = (reachable > 0).then(|| (item.compact_base + reachable - 1) as i32);
-                for (r, slot_idx) in indices.iter_mut().enumerate() {
-                    if r >= reachable {
-                        // Unreachable rows after an illegal or EOS draft alias the last reachable
-                        // legal mask when row 0 succeeded (keeping target softmax finite for chain
-                        // verification), or stay zeroed (compact_base + 0) when reachable == 0
-                        // (stopped/error fail-closed).
-                        *slot_idx = last_reachable_idx.unwrap_or(item.compact_base as i32);
-                        continue;
-                    }
-                    let row_words = &mask_slice[r * mask_words..(r + 1) * mask_words];
-                    if row_words.iter().all(|&w| w == -1) {
-                        // All vocabulary bits are permitted: skip device mask load.
-                        *slot_idx = -1;
-                        prev_slot = None;
-                    } else if let Some((prev_r, prev_idx)) = prev_slot
-                        && row_words == &mask_slice[prev_r * mask_words..(prev_r + 1) * mask_words]
-                    {
-                        // Alias identical adjacent compact masks for GPU L2 locality.
-                        *slot_idx = prev_idx;
-                    } else {
-                        let idx = (item.compact_base + r) as i32;
-                        *slot_idx = idx;
-                        prev_slot = Some((r, idx));
-                    }
-                }
-            }
-            Err(error) => {
-                item.entry.error = Some(error);
-                mask_slice.fill(0);
-                for (r, slot_idx) in indices.iter_mut().enumerate() {
-                    *slot_idx = (item.compact_base + r) as i32;
-                }
-            }
-        }
-        indices
-    };
-
-    let row_assignments: Vec<(usize, Vec<i32>)> = if planned.len() == 1 {
-        let item = &mut planned[0];
-        let slice = if item.overflowed_dma {
-            &mut compact_masks[0..0]
-        } else {
-            let start = item.compact_base * mask_words;
-            let end = (item.compact_base + item.lane.row_count) * mask_words;
-            &mut compact_masks[start..end]
-        };
-        let indices = process_one(item, slice);
-        vec![(item.lane.row_offset, indices)]
-    } else {
-        // Split `compact_masks` into disjoint mutable slices matching `compact_base` order.
-        let mut slices: Vec<&mut [i32]> = Vec::with_capacity(planned.len());
-        let mut rest = compact_masks;
-        let mut consumed = 0usize;
-        for item in &planned {
-            if item.overflowed_dma {
-                slices.push(&mut []);
-            } else {
-                let gap = (item.compact_base - consumed) * mask_words;
-                let (_, after_gap) = rest.split_at_mut(gap);
-                let len = item.lane.row_count * mask_words;
-                let (mine, tail) = after_gap.split_at_mut(len);
-                slices.push(mine);
-                rest = tail;
-                consumed = item.compact_base + item.lane.row_count;
-            }
-        }
-        let mut results: Vec<(usize, Vec<i32>)> = planned
-            .iter()
-            .map(|p| (p.lane.row_offset, Vec::new()))
-            .collect();
-        rayon::scope(|scope| {
-            for ((item, slice), out) in planned
-                .iter_mut()
-                .zip(slices.into_iter())
-                .zip(results.iter_mut())
-            {
-                scope.spawn(move |_| {
-                    out.1 = process_one(item, slice);
-                });
-            }
-        });
-        results
-    };
-
-    for (row_offset, indices) in row_assignments {
-        for (r, idx) in indices.into_iter().enumerate() {
-            if let Some(dst) = row_mask_index.get_mut(row_offset + r) {
-                *dst = idx;
-            }
-        }
-    }
-    for item in planned {
-        slots[item.lane.slot] = Some(item.entry);
-    }
+    evaluate_scratch_lanes(
+        &mut scratch,
+        slots,
+        row_mask_index,
+        compact_masks,
+        dma_rows,
+        word_offset,
+        mask_words,
+    );
 }
 
 struct Staging {
@@ -711,6 +901,48 @@ fn apply_slot_unregister(
     }
 }
 
+fn apply_slot_rekey(
+    slots: &mut [Option<SlotEntry>; REQUEST_LANES],
+    request_capacity: usize,
+    slot: usize,
+    old_generation: u64,
+    new_generation: u64,
+) -> std::result::Result<(), (Error, bool)> {
+    if slot >= request_capacity || old_generation == 0 || new_generation == 0 {
+        return Err((
+            Error::execution(
+                ExecutionError::State,
+                "invalid slot or generation for grammar delivery rekey",
+            ),
+            false,
+        ));
+    }
+    let Some(entry) = slots[slot].as_mut() else {
+        return Err((
+            Error::execution(
+                ExecutionError::State,
+                "async grammar evaluator missing during generation rekey",
+            ),
+            true,
+        ));
+    };
+    if entry.generation != old_generation {
+        return Err((
+            Error::execution(
+                ExecutionError::State,
+                "async grammar generation mismatch during generation rekey",
+            ),
+            false,
+        ));
+    }
+    if let Some(error) = entry.error.take() {
+        slots[slot] = None;
+        return Err((error, true));
+    }
+    entry.generation = new_generation;
+    Ok(())
+}
+
 struct FrameJob {
     sequence: u64,
     frame: usize,
@@ -725,6 +957,12 @@ enum Command {
         slot: usize,
         generation: u64,
         evaluator: Box<dyn GrammarEvaluator>,
+    },
+    Rekey {
+        slot: usize,
+        old_generation: u64,
+        new_generation: u64,
+        reply: mpsc::SyncSender<std::result::Result<(), (Error, bool)>>,
     },
     ConfirmCommitted {
         slot: usize,
@@ -749,8 +987,8 @@ enum Command {
 pub struct Controller {
     descriptor: Descriptor,
     request_capacity: usize,
-    staging: Arc<[Staging; STAGING_FRAMES]>,
-    unconstrained_index: PinnedHost,
+    staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
+    unconstrained_index: Option<PinnedHost>,
     frames: Mutex<FrameTable>,
     step_hints: Mutex<HashMap<u64, usize>>,
     active_slots: AtomicU64,
@@ -810,7 +1048,7 @@ impl Controller {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let (sender, receiver) = mpsc::channel();
-        let worker_staging = Arc::clone(&staging);
+        let worker_staging = Some(Arc::clone(&staging));
         let worker_cancelled = Arc::clone(&cancelled);
         let worker_descriptor = descriptor.clone();
         let worker = thread::Builder::new()
@@ -833,8 +1071,50 @@ impl Controller {
         Ok(Arc::new(Self {
             descriptor,
             request_capacity,
-            staging,
-            unconstrained_index,
+            staging: Some(staging),
+            unconstrained_index: Some(unconstrained_index),
+            frames: Mutex::new(FrameTable::default()),
+            step_hints: Mutex::new(HashMap::new()),
+            active_slots: AtomicU64::new(0),
+            cancelled,
+            sender: Mutex::new(Some(sender)),
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(
+        descriptor: Descriptor,
+        request_capacity: usize,
+        completion_token_capacity: usize,
+    ) -> Result<Arc<Self>> {
+        descriptor.validate(request_capacity, completion_token_capacity)?;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        let worker_cancelled = Arc::clone(&cancelled);
+        let worker_descriptor = descriptor.clone();
+        let worker = thread::Builder::new()
+            .name("flare-grammar-test".into())
+            .spawn(move || {
+                run_grammar_worker(
+                    receiver,
+                    None,
+                    worker_cancelled,
+                    worker_descriptor,
+                    request_capacity,
+                );
+            })
+            .map_err(|error| {
+                ExecutionError::Worker(Failure::caused_by(
+                    format!("cannot start flare-grammar worker: {error}"),
+                    error,
+                ))
+            })?;
+        Ok(Arc::new(Self {
+            descriptor,
+            request_capacity,
+            staging: None,
+            unconstrained_index: None,
             frames: Mutex::new(FrameTable::default()),
             step_hints: Mutex::new(HashMap::new()),
             active_slots: AtomicU64::new(0),
@@ -877,6 +1157,52 @@ impl Controller {
             generation,
             evaluator,
         })
+    }
+
+    /// Atomically advance a registered slot's generation (for example, across a conditioned-window
+    /// restore that increments the request handle's generation while idle).
+    pub fn rekey_slot(
+        &self,
+        slot: usize,
+        old_generation: u64,
+        new_generation: u64,
+    ) -> Result<()> {
+        if slot >= self.request_capacity || old_generation == 0 || new_generation == 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "invalid slot or generation for grammar delivery rekey",
+            ));
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        if let Err(error) = self.send(Command::Rekey {
+            slot,
+            old_generation,
+            new_generation,
+            reply: reply_tx,
+        }) {
+            self.active_slots
+                .fetch_and(!(1u64 << slot), Ordering::Release);
+            return Err(error);
+        }
+        match reply_rx.recv() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err((error, cleared))) => {
+                if cleared {
+                    self.active_slots
+                        .fetch_and(!(1u64 << slot), Ordering::Release);
+                }
+                Err(error)
+            }
+            Err(error) => {
+                self.active_slots
+                    .fetch_and(!(1u64 << slot), Ordering::Release);
+                Err(ExecutionError::Worker(Failure::caused_by(
+                    "flare-grammar worker exited during slot generation rekey",
+                    error,
+                ))
+                .into())
+            }
+        }
     }
 
     /// Asynchronously record committed tokens after frame completion so slots that skip
@@ -1000,12 +1326,13 @@ impl Controller {
 
 fn run_grammar_worker(
     receiver: mpsc::Receiver<Command>,
-    staging: Arc<[Staging; STAGING_FRAMES]>,
+    staging: Option<Arc<[Staging; STAGING_FRAMES]>>,
     cancelled: Arc<AtomicBool>,
     descriptor: Descriptor,
     request_capacity: usize,
 ) {
     let mut slots: [Option<SlotEntry>; REQUEST_LANES] = std::array::from_fn(|_| None);
+    let mut scratch = WorkerScratch::default();
     while let Ok(command) = receiver.recv() {
         match command {
             Command::Register {
@@ -1014,6 +1341,21 @@ fn run_grammar_worker(
                 evaluator,
             } => {
                 apply_slot_register(&mut slots, request_capacity, slot, generation, evaluator);
+            }
+            Command::Rekey {
+                slot,
+                old_generation,
+                new_generation,
+                reply,
+            } => {
+                let result = apply_slot_rekey(
+                    &mut slots,
+                    request_capacity,
+                    slot,
+                    old_generation,
+                    new_generation,
+                );
+                let _ = reply.send(result);
             }
             Command::ConfirmCommitted {
                 slot,
@@ -1041,14 +1383,17 @@ fn run_grammar_worker(
                 let _ = reply.send(taken);
             }
             Command::ProcessFrame(job) => {
-                process_frame_job(
-                    &job,
-                    &mut slots,
-                    &staging[job.frame],
-                    &cancelled,
-                    &descriptor,
-                    request_capacity,
-                );
+                if let Some(frames) = staging.as_ref() {
+                    process_frame_job(
+                        &job,
+                        &mut slots,
+                        &mut scratch,
+                        &frames[job.frame],
+                        &cancelled,
+                        &descriptor,
+                        request_capacity,
+                    );
+                }
             }
             Command::Shutdown => break,
         }
@@ -1066,6 +1411,7 @@ fn publish_staging_ready(staging: &Staging, generation: u32) {
 fn process_frame_job(
     job: &FrameJob,
     slots: &mut [Option<SlotEntry>; REQUEST_LANES],
+    scratch: &mut WorkerScratch,
     staging: &Staging,
     cancelled: &AtomicBool,
     descriptor: &Descriptor,
@@ -1117,15 +1463,16 @@ fn process_frame_job(
         )
     };
 
-    match decode_mailbox_lanes(
+    match decode_mailbox_into_scratch(
         mailbox_words,
         request_capacity,
         descriptor.max_packed_rows,
         descriptor.commit_token_capacity,
+        scratch,
     ) {
-        Ok((_packed_rows, lanes)) => {
-            evaluate_frame_lanes(
-                &lanes,
+        Ok(_packed_rows) => {
+            evaluate_scratch_lanes(
+                scratch,
                 slots,
                 row_mask_index,
                 compact_masks,
@@ -1210,10 +1557,26 @@ impl Transfers {
                 "grammar delivery device mask buffers are smaller than declared geometry",
             ));
         }
+        let staging_frames = binding.controller.staging.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::State,
+                "grammar delivery controller lacks pinned CUDA staging buffers",
+            )
+        })?;
+        let unconstrained_index = binding
+            .controller
+            .unconstrained_index
+            .as_ref()
+            .ok_or_else(|| {
+                Error::execution(
+                    ExecutionError::State,
+                    "grammar delivery controller lacks unconstrained index buffer",
+                )
+            })?;
         let mut flags = [0usize; STAGING_FRAMES];
         let mut mapped_index = [0usize; STAGING_FRAMES];
         let mut mapped_masks = [0usize; STAGING_FRAMES];
-        for (frame, staging) in binding.controller.staging.iter().enumerate() {
+        for (frame, staging) in staging_frames.iter().enumerate() {
             flags[frame] = stream.mapped_address(&staging.ready)?;
             if map_data {
                 mapped_index[frame] = stream.mapped_address(&staging.row_mask_index)?;
@@ -1221,7 +1584,7 @@ impl Transfers {
             }
         }
         let mapped_unconstrained = if map_data {
-            stream.mapped_address(&binding.controller.unconstrained_index)?
+            stream.mapped_address(unconstrained_index)?
         } else {
             0
         };
@@ -1272,7 +1635,11 @@ impl Transfers {
                         )?,
                         None => self.stream.upload(
                             self.device_row_mask_index,
-                            &self.binding.controller.unconstrained_index,
+                            self.binding
+                                .controller
+                                .unconstrained_index
+                                .as_ref()
+                                .expect("validated unconstrained index buffer"),
                             0,
                             index_bytes,
                         )?,
@@ -1300,7 +1667,12 @@ impl Transfers {
             let _ = self.binding.controller.finish_frame(sequence);
             return Err(error);
         }
-        let staging = &self.binding.controller.staging[frame];
+        let staging = &self
+            .binding
+            .controller
+            .staging
+            .as_ref()
+            .expect("validated staging frames")[frame];
         self.stream.wait(inputs_ready)?;
         unsafe {
             match compute {
@@ -1637,6 +2009,166 @@ mod tests {
         assert_eq!(masks[rmi[1] as usize], 0);
         assert_eq!(masks[rmi[2] as usize], 1 << 3);
         assert_eq!(masks[rmi[3] as usize], 1 << 4);
+    }
+
+    #[test]
+    fn overflowed_dma_lane_uses_dedicated_zero_row_without_aliasing_fitting_peer() {
+        // Case 1: overflowing lane first (8 rows > dma_rows=6), fitting peer second (2 rows).
+        let lanes_overflow_first = vec![
+            DecodedLane {
+                slot: 0,
+                generation: 1,
+                row_offset: 0,
+                row_count: 8,
+                last_commit_seq: 0,
+                last_emitted: vec![],
+                proposed: vec![1, 2, 3, 4, 5, 6, 7],
+            },
+            DecodedLane {
+                slot: 1,
+                generation: 2,
+                row_offset: 8,
+                row_count: 2,
+                last_commit_seq: 0,
+                last_emitted: vec![],
+                proposed: vec![3],
+            },
+        ];
+        let mut slots: [Option<SlotEntry>; REQUEST_LANES] = std::array::from_fn(|_| None);
+        slots[0] = Some(SlotEntry {
+            generation: 1,
+            applied_commit_seq: 0,
+            evaluator: Box::new(DeterministicSequenceEvaluator {
+                allowed_sequence: vec![1, 2, 3, 4, 5, 6, 7, 8],
+                pos: 0,
+                fail_at: None,
+            }),
+            error: None,
+        });
+        slots[1] = Some(SlotEntry {
+            generation: 2,
+            applied_commit_seq: 0,
+            evaluator: Box::new(DeterministicSequenceEvaluator {
+                allowed_sequence: vec![3, 4],
+                pos: 0,
+                fail_at: None,
+            }),
+            error: None,
+        });
+        let mut rmi = vec![-1i32; 10];
+        let mut masks = vec![-1i32; 6];
+        evaluate_frame_lanes(&lanes_overflow_first, &mut slots, &mut rmi, &mut masks, 6, 0, 1);
+
+        assert!(slots[0].as_ref().unwrap().error.is_some());
+        assert!(slots[1].as_ref().unwrap().error.is_none());
+        // Row 0 stays strictly all-zero; overflowing lane points exclusively at row 0.
+        assert_eq!(masks[0], 0);
+        assert!(rmi[0..8].iter().all(|&idx| idx == 0));
+        // Fitting peer uses rows >= 1 and preserves its exact masks.
+        assert!(rmi[8] >= 1 && rmi[9] >= 1);
+        assert_eq!(masks[rmi[8] as usize], 1 << 3);
+        assert_eq!(masks[rmi[9] as usize], 1 << 4);
+
+        // Case 2: fitting peer first (3 rows), overflowing lane second (2 rows) with dma_rows=4.
+        let lanes_fit_first = vec![
+            DecodedLane {
+                slot: 0,
+                generation: 1,
+                row_offset: 0,
+                row_count: 3,
+                last_commit_seq: 0,
+                last_emitted: vec![],
+                proposed: vec![1, 2],
+            },
+            DecodedLane {
+                slot: 1,
+                generation: 2,
+                row_offset: 3,
+                row_count: 2,
+                last_commit_seq: 0,
+                last_emitted: vec![],
+                proposed: vec![5],
+            },
+        ];
+        slots[0] = Some(SlotEntry {
+            generation: 1,
+            applied_commit_seq: 0,
+            evaluator: Box::new(DeterministicSequenceEvaluator {
+                allowed_sequence: vec![1, 2, 3],
+                pos: 0,
+                fail_at: None,
+            }),
+            error: None,
+        });
+        slots[1] = Some(SlotEntry {
+            generation: 2,
+            applied_commit_seq: 0,
+            evaluator: Box::new(DeterministicSequenceEvaluator {
+                allowed_sequence: vec![5, 6],
+                pos: 0,
+                fail_at: None,
+            }),
+            error: None,
+        });
+        let mut rmi = vec![-1i32; 5];
+        let mut masks = vec![-1i32; 4];
+        evaluate_frame_lanes(&lanes_fit_first, &mut slots, &mut rmi, &mut masks, 4, 0, 1);
+
+        assert!(slots[0].as_ref().unwrap().error.is_none());
+        assert!(slots[1].as_ref().unwrap().error.is_some());
+        assert_eq!(masks[0], 0);
+        assert_eq!(rmi[3], 0);
+        assert_eq!(rmi[4], 0);
+        assert_eq!(rmi[0], 1);
+        assert_eq!(rmi[1], 2);
+        assert_eq!(rmi[2], 3);
+        assert_eq!(masks[1], 1 << 1);
+        assert_eq!(masks[2], 1 << 2);
+        assert_eq!(masks[3], 1 << 3);
+    }
+
+    #[test]
+    fn controller_rekey_slot_updates_generation_and_fails_on_missing_or_mismatch() {
+        let controller = Controller::new_for_test(
+            Descriptor {
+                mailbox_buffer: "mb".into(),
+                row_mask_index_buffer: "rmi".into(),
+                masks_buffer: "masks".into(),
+                ready_event: "ev".into(),
+                max_packed_rows: 8,
+                mask_words: 1,
+                commit_token_capacity: 8,
+                readiness_interval: None,
+                vocab_word_offset: 0,
+            },
+            4,
+            8,
+        )
+        .unwrap();
+        let eval = DeterministicSequenceEvaluator {
+            allowed_sequence: vec![1, 2],
+            pos: 0,
+            fail_at: None,
+        };
+        controller.register_slot(1, 7, Box::new(eval)).unwrap();
+        assert_eq!(controller.active_slot_mask(), 1u64 << 1);
+
+        // Wrong old generation fails without clobbering the live slot's active bit.
+        assert!(controller.rekey_slot(1, 99, 8).is_err());
+        assert_eq!(controller.active_slot_mask(), 1u64 << 1);
+
+        // Rekey with matching generation succeeds and preserves evaluator.
+        controller.rekey_slot(1, 7, 8).unwrap();
+        assert_eq!(controller.active_slot_mask(), 1u64 << 1);
+
+        // Old generation no longer matches take_slot; new generation succeeds.
+        assert!(controller.take_slot(1, 7).unwrap().is_none());
+        let taken = controller.take_slot(1, 8).unwrap();
+        assert!(taken.is_some());
+        assert_eq!(controller.active_slot_mask(), 0);
+
+        // Missing slot fails rekey.
+        assert!(controller.rekey_slot(1, 8, 9).is_err());
     }
 }
 

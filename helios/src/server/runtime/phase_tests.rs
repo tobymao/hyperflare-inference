@@ -2856,6 +2856,7 @@ fn observe_prefill(worker: &mut Worker<'_>, cap: usize, work: usize, pos: u64, n
             wall_ns: ns,
             queued: false,
             readiness: None,
+            grammar_wait_ns: None,
         },
     );
 }
@@ -9071,7 +9072,8 @@ fn async_grammar_reclaims_and_advances_grammar_across_thinking_budget_cut() {
 
         let mut worker = fixture.worker(receiver);
         worker.grammar_delivery = Some(controller.clone());
-        worker.async_grammar_covers_prefill = true;
+        worker.async_grammar_covers_standard = true;
+        worker.async_grammar_covers_scored = true;
         assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
         let handle = worker.active[0].as_ref().unwrap().request;
         let slot = handle.slot as usize;
@@ -9109,6 +9111,484 @@ fn async_grammar_reclaims_and_advances_grammar_across_thinking_budget_cut() {
             .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
             .unwrap();
     }
+}
+
+#[test]
+fn async_grammar_rekeys_controller_slot_on_conditioned_window_resume() {
+    use crate::execution::{BufferDescriptor, Dtype, GraphDescriptor, InputBinding, SamplingMode};
+    use crate::frontend::images::{
+        ImageInput, ImageLimits, ImageProcessor, ImageSettings, ImageSource, PreparedImageInput,
+        QwenImageSettings, RgbImage,
+    };
+    use crate::model::PromptData;
+    use crate::model::contract::{GraphContract, GraphOperation, InputIndexing, ValueSource};
+
+    let mut fixture = Fixture::new();
+    fixture.config.limits.max_sequence_tokens = 512;
+    fixture.config.prepared_sequence_tokens = 512;
+    fixture.config.contract.input_vocabulary = 250_000;
+    fixture.config.contract.vision = crate::model::VisionCapabilities {
+        feature_slots: 1,
+        features_per_request: 1,
+        max_images: 4,
+        patches_per_feature: 4,
+        patch_capacities: vec![256],
+        patch_features: 0,
+    };
+    fixture.config.contract.frontend = serde_json::from_str::<crate::model::PreparedContract>(
+        include_str!("../../../tests/support/contracts/qwen38.json"),
+    )
+    .unwrap()
+    .frontend;
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    let mut bindings = vec![];
+    let mut semantic = vec![];
+    for (index, (name, source, dtype)) in [
+        ("window_vision_slot", ValueSource::RequestSlot, Dtype::Int64),
+        (
+            "window_vision_generation",
+            ValueSource::RequestGeneration,
+            Dtype::Int64,
+        ),
+        (
+            "window_vision_feature_slot",
+            ValueSource::ImageFeatureSlot,
+            Dtype::Int32,
+        ),
+        (
+            "window_vision_feature_offset",
+            ValueSource::ImageTensor,
+            Dtype::Int32,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut binding = crate::model::testing::binding(name, source, InputIndexing::Scalar, 0, 0);
+        if source == ValueSource::ImageTensor {
+            binding.tensor = "vision_feature_offset".into();
+        }
+        semantic.push(binding);
+        let nbytes = dtype.size();
+        manifest.buffers.push(BufferDescriptor {
+            name: name.into(),
+            address: 1_000_000 + index * 16,
+            nbytes,
+            dtype,
+            shape: vec![1],
+            strides: vec![1],
+        });
+        bindings.push(InputBinding {
+            buffer_name: name.into(),
+            host_offset: manifest.input_frame_bytes,
+            nbytes,
+        });
+        manifest.input_frame_bytes += 16;
+    }
+    fixture.config.contract.graphs.push(GraphContract {
+        tuned_bindings: vec![],
+        graph: "Vision-1-256".into(),
+        kind: GraphOperation::Vision,
+        inputs: semantic,
+        state: vec![],
+        state_rows_per_request: 1,
+        draft_cursor: None,
+        embedding_tables: vec![],
+        pending_token: None,
+        outputs: vec![],
+    });
+    manifest.graphs.push(GraphDescriptor {
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        name: "Vision-1-256".into(),
+        kind: GraphKind::Vision,
+        handle: 1,
+        batch_capacity: 1,
+        token_capacity: 256,
+        prefill_capacity: 0,
+        estimated_duration_ns: 1000,
+        input_bindings: bindings,
+        packed_token_capacity: 0,
+        output_bindings: vec![],
+        sampling_mode: SamplingMode::General,
+    });
+    let processor = Arc::new(
+        ImageProcessor::load(
+            ImageSettings::Qwen(QwenImageSettings {
+                min_pixels: 1024,
+                max_pixels: 1024,
+                position_side: 48,
+                image_token_id: 248056,
+                video_token_id: 248057,
+            }),
+            ImageLimits {
+                patches_per_feature: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+    );
+    let mut tokens = vec![0; 100];
+    let mut data = PromptData {
+        positions: (0..100).map(|n| [n; 3]).collect(),
+        vision_token_indices: vec![-1; 100],
+        ..Default::default()
+    };
+    let mut images = vec![];
+    for (index, position) in [10, 40, 70].into_iter().enumerate() {
+        let source = Arc::new(RgbImage::new(32, 32, vec![index as u8; 32 * 32 * 3]).unwrap());
+        images.push(PreparedImageInput::new(
+            ImageInput {
+                description: processor.describe_image(&source).unwrap(),
+                source: ImageSource::Decoded(source),
+            },
+            position..position + 1,
+            index..index + 1,
+            processor.clone(),
+        ));
+        tokens[position] = 248056;
+        data.vision_token_indices[position] = index as i32;
+    }
+
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: fixture.config.contract.vocabulary.div_ceil(32),
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 0,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, _generation) = fixture.incoming_for(tokens, 1, data);
+    incoming.prompt.conditioned_inputs = images;
+    incoming.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut scheduler = RequestScheduler::new(
+        fixture.config.identity,
+        fixture.config.limits,
+        crate::model::scheduler_capabilities(&fixture.config),
+    )
+    .unwrap();
+    scheduler
+        .measured_graph_durations(&manifest.graphs)
+        .unwrap();
+    let (_admin_tx, admin_rx) = mpsc::channel();
+    let mut worker = Worker::new(
+        &fixture.config,
+        &fixture.frontend,
+        &fixture.stop,
+        &fixture.metrics,
+        scheduler,
+        receiver,
+        admin_rx,
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(crate::execution::SleepStatus::default())),
+        4,
+    );
+    worker.inputs = Some(crate::model::Inputs::new(&fixture.config, &manifest).unwrap());
+    worker.image_preparation = Some(ImagePreparation::new(None));
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+
+    let _ = worker.admit().unwrap();
+    let original = worker.active[0].as_ref().unwrap().request;
+    let slot = original.slot as usize;
+    assert!(worker.active[slot].as_ref().unwrap().async_grammar);
+
+    let mut sequence = 0;
+    let mut saw_rollover = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !saw_rollover {
+        let _ = worker.admit().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        let Some(step) = worker.scheduler.plan() else {
+            std::thread::yield_now();
+            continue;
+        };
+        sequence += 1;
+        worker.reserve_and_pack(&step, Fence(sequence)).unwrap();
+        let frame = completion(&worker, &step, sequence, None);
+        worker.complete(step.kind, frame).unwrap();
+        let ready = worker.active[slot].as_ref().is_some_and(|active| {
+            worker
+                .scheduler
+                .request(active.request)
+                .unwrap()
+                .conditioned_window_ready()
+        });
+        worker.publish().unwrap();
+        if ready {
+            saw_rollover = true;
+            let resumed = worker.active[slot].as_ref().unwrap().request;
+            assert_eq!(resumed.generation, original.generation + 1);
+            assert!(worker.active[slot].as_ref().unwrap().async_grammar);
+            assert_eq!(controller.active_slot_mask(), 1u64 << slot);
+            // Controller slot must now be keyed under the new generation, not the old one.
+            assert!(controller.take_slot(slot, original.generation).unwrap().is_none());
+            let reclaimed = controller.take_slot(slot, resumed.generation).unwrap();
+            assert!(reclaimed.is_some());
+        }
+    }
+}
+
+#[test]
+fn async_grammar_preemption_error_isolates_affected_request_without_crashing_worker() {
+    let (fixture, compiler, _eos, _think_end) = speculative_reasoning_fixture();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 0,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+    let grammar_a = compiler.compile_lark("start: \"a\"").unwrap();
+    let grammar_b = compiler.compile_lark("start: \"b\"").unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut req_a, mut gen_a) = fixture.incoming(vec![0, 1], 4);
+    req_a.prompt.grammar = Some(grammar_a);
+    let (mut req_b, _gen_b) = fixture.incoming(vec![0, 1], 4);
+    req_b.prompt.grammar = Some(grammar_b);
+    sender.send(WorkerMessage::Text(vec![req_a, req_b])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle_a = worker.active[0].as_ref().unwrap().request;
+    let handle_b = worker.active[1].as_ref().unwrap().request;
+
+    // Latch an evaluator error on slot 0 by confirming an illegal token ("b" = token 1 when only "a" = token 0 is valid).
+    controller
+        .confirm_committed(0, handle_a.generation, 1, vec![1])
+        .unwrap();
+
+    // Parking slot 0 must isolate the error to request A without returning Err to worker.run,
+    // and must leave slot 1 active and healthy.
+    worker
+        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, false, None)
+        .unwrap();
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    assert!(worker.active[1].as_ref().is_some_and(|a| a.request == handle_b));
+    let outcome = gen_a.events.try_recv();
+    assert!(
+        matches!(outcome, Ok(GenerationEvent::Error(_))),
+        "expected Error event for request A, got {outcome:?}"
+    );
+}
+
+#[test]
+fn async_grammar_missing_evaluator_fails_closed_on_preemption_and_reasoning_cut() {
+    let (fixture, compiler, _eos, think_end) = speculative_reasoning_fixture();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 0,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+
+    // Case 1: missing evaluator on park_with_tokens_and_mask fails closed instead of parking unconstrained.
+    let (sender, receiver) = mpsc::channel();
+    let (mut req, mut gen1) = fixture.incoming(vec![0, 1], 4);
+    req.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    sender.send(WorkerMessage::Text(vec![req])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    controller.unregister_slot(0, handle.generation);
+
+    worker
+        .park_with_tokens_and_mask(0, vec![0, 1], 0, 4, false, None)
+        .unwrap();
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    assert!(matches!(gen1.events.try_recv(), Ok(GenerationEvent::Error(_))));
+
+    // Case 2: missing evaluator on reasoning_cut fails closed instead of continuing unconstrained.
+    let output_cfg =
+        reasoning_output_config(&fixture, crate::output::tagged::OutputStart::Reasoning);
+    let envelope = crate::output::OutputPipeline::grammar_envelope(&output_cfg).unwrap();
+    let grammar = compiler
+        .compile_lark_in("start: \"cd\"", Some(&envelope))
+        .unwrap();
+    let (mut req2, mut gen2) = fixture.incoming(vec![0, 1, 0, 1], 2);
+    req2.prompt.grammar = Some(grammar);
+    req2.prompt.reasoning_cut = Some(ReasoningCut {
+        close: vec![think_end],
+        after: 4,
+        output: Some(output_cfg),
+    });
+    sender.send(WorkerMessage::Text(vec![req2])).unwrap();
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle2 = worker.active[0].as_ref().unwrap().request;
+    advance(&mut worker, GraphKind::Init, 1, None);
+    advance(&mut worker, GraphKind::Prefill, 2, Some(0));
+    advance(&mut worker, GraphKind::Snapshot, 3, None);
+    advance_eos(&mut worker, GraphKind::Decode, 4, 1);
+    controller.unregister_slot(0, handle2.generation);
+
+    assert!(worker.publish().unwrap());
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    let mut saw_failed = false;
+    while let Ok(ev) = gen2.events.try_recv() {
+        if matches!(ev, GenerationEvent::Error(_)) {
+            saw_failed = true;
+        }
+    }
+    assert!(saw_failed, "missing evaluator on reasoning_cut must fail request closed");
+}
+
+#[test]
+fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests() {
+    use crate::execution::{GraphDescriptor, SamplingMode};
+
+    let fixture = Fixture::new();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 0,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+
+    // Build a manifest where Prefill/Decode have grammar_delivery=true but ScoredPrefill has false.
+    let mut manifest = crate::model::testing::manifest(&fixture.config);
+    manifest.grammar_delivery = Some(crate::grammar_delivery::Binding {
+        controller: controller.clone(),
+        event: 0x1,
+    });
+    for g in &mut manifest.graphs {
+        if matches!(
+            g.kind,
+            GraphKind::Prefill
+                | GraphKind::TerminalPrefill
+                | GraphKind::Resume
+                | GraphKind::Decode
+                | GraphKind::Speculative
+        ) {
+            g.grammar_delivery = true;
+        }
+    }
+    manifest.graphs.push(GraphDescriptor {
+        grammar_delivery: false,
+        tuned_bindings: vec![],
+        output_bindings: vec![],
+        confidence_width: 0,
+        draft_tokens: 0,
+        packed_token_capacity: 0,
+        name: "scored_prefill".into(),
+        kind: GraphKind::ScoredPrefill,
+        sampling_mode: SamplingMode::General,
+        batch_capacity: 1,
+        token_capacity: 8,
+        prefill_capacity: 0,
+        input_bindings: vec![],
+        handle: 99,
+        estimated_duration_ns: 1_000,
+    });
+    assert_eq!(async_grammar_coverage(&manifest), (true, false));
+
+    // When ScoredPrefill also declares grammar_delivery=true, both standard and scored are covered.
+    manifest.graphs.last_mut().unwrap().grammar_delivery = true;
+    assert_eq!(async_grammar_coverage(&manifest), (true, true));
+
+    // If a Decode graph lacks grammar_delivery, neither standard nor scored uses async grammar,
+    // ensuring GrammarEnabled is never left frozen at token 0.
+    for g in &mut manifest.graphs {
+        if g.kind == GraphKind::Decode {
+            g.grammar_delivery = false;
+        }
+    }
+    assert_eq!(async_grammar_coverage(&manifest), (false, false));
+
+    // Verify admission behavior: standard request gets async grammar (GrammarEnabled=0) while
+    // prompt_logprobs request on (true, false) core falls back to sync grammar (GrammarEnabled=1).
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let (mut std_req, _std_gen) = fixture.incoming(vec![0, 1], 4);
+    std_req.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    let (mut scored_req, _scored_gen) = fixture.incoming(vec![0, 1], 4);
+    scored_req.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    scored_req.prompt.prompt_logprobs = true;
+    sender
+        .send(WorkerMessage::Text(vec![std_req, scored_req]))
+        .unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
+    worker.grammar_delivery = Some(controller);
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = false;
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    assert!(worker.active[0].as_ref().unwrap().async_grammar);
+    assert!(!worker.admissions[0].as_ref().unwrap().grammar.is_enabled());
+    assert!(!worker.active[1].as_ref().unwrap().async_grammar);
+    assert!(worker.admissions[1].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.active[1].as_ref().unwrap().incoming.prompt.grammar.is_some());
 }
 
 #[test]
@@ -10363,6 +10843,7 @@ fn observe_prefill_rate_updates_on_half_filled_single_lane_prefill_and_skips_par
         wall_ns: 10_000_000,
         queued: false,
         readiness: None,
+        grammar_wait_ns: None,
     };
 
     // Under 50% fill (31 * 2 < 64) must be ignored.

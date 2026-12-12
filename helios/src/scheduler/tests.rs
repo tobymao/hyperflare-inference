@@ -2633,6 +2633,7 @@ fn execution_plan_survives_unrelated_arrival_and_cost_observation() {
         &plan,
         crate::execution::ExecutionTiming {
             readiness: None,
+            grammar_wait_ns: None,
             gpu_ns: [
                 Some(20),
                 Some(30),
@@ -2814,6 +2815,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
             &plan,
             ExecutionTiming {
                 readiness: None,
+                grammar_wait_ns: None,
                 gpu_ns: [
                     Some(1100),
                     None,
@@ -2848,6 +2850,7 @@ fn graph_duration_median_excludes_host_delay_and_queue_wait() {
         &plan,
         ExecutionTiming {
             readiness: None,
+            grammar_wait_ns: None,
             gpu_ns: [None; 16],
             wall_ns: 999_999,
             queued: false,
@@ -2867,7 +2870,7 @@ fn readiness_correction_changes_shape_cost_without_changing_service_time() {
     gpu_ns[0] = Some(10_000);
     gpu_ns[1] = Some(9_000);
     let mut timing = ExecutionTiming { gpu_ns, readiness: Some(ReadinessIntervals::decode(&timestamps).unwrap()),
-        wall_ns: 12_000, queued: false };
+        grammar_wait_ns: None, wall_ns: 12_000, queued: false };
     costs.observe(&step, timing);
     assert_eq!(costs.get(&step), Some(8_000));
     assert_eq!(cost::observed_duration_ns(timing), Some(12_000));

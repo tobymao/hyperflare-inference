@@ -11,7 +11,6 @@ pub const MAX_READINESS_INTERVALS: usize = 64;
 pub struct ReadinessIntervals {
     pub(crate) intervals: [[u64; 2]; MAX_READINESS_INTERVALS],
     pub(crate) len: usize,
-    pub(crate) grammar_wait_ns: u64,
 }
 
 impl Default for ReadinessIntervals {
@@ -19,7 +18,6 @@ impl Default for ReadinessIntervals {
         Self {
             intervals: [[0; 2]; MAX_READINESS_INTERVALS],
             len: 0,
-            grammar_wait_ns: 0,
         }
     }
 }
@@ -50,24 +48,16 @@ impl ReadinessIntervals {
         Ok(result)
     }
 
-    pub(crate) fn decode_grammar_only(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode_single_wait_ns(bytes: &[u8]) -> Result<u64> {
         let single = Self::decode(bytes)?;
         if single.len != 1 {
             return Err(invalid("grammar readiness expects a single interval"));
         }
-        Ok(Self {
-            grammar_wait_ns: single.embedding_wait_ns(),
-            ..Self::default()
-        })
-    }
-
-    pub(crate) fn with_grammar_wait(mut self, grammar_wait_ns: u64) -> Self {
-        self.grammar_wait_ns = grammar_wait_ns;
-        self
+        Ok(single.wait_ns())
     }
 
     pub(crate) fn merge(&mut self, peer: Self) -> Result<()> {
-        if self.len != peer.len {
+        if self.len == 0 || self.len != peer.len {
             return Err(invalid("rank readiness interval counts differ"));
         }
         for (local, remote) in self.intervals[..self.len]
@@ -77,11 +67,10 @@ impl ReadinessIntervals {
             local[0] = local[0].min(remote[0]);
             local[1] = local[1].min(remote[1]);
         }
-        self.grammar_wait_ns = self.grammar_wait_ns.max(peer.grammar_wait_ns);
         Ok(())
     }
 
-    pub fn embedding_wait_ns(&self) -> u64 {
+    pub fn wait_ns(&self) -> u64 {
         // With a shared barrier endpoint E, min(E - arrival) - min(E - ready)
         // is max(ready) - max(arrival). Rank-local clocks cancel in each span.
         self.intervals[..self.len]
@@ -89,14 +78,6 @@ impl ReadinessIntervals {
             .fold(0u64, |total, pair| {
                 total.saturating_add(pair[0].saturating_sub(pair[1]))
             })
-    }
-
-    pub fn grammar_wait_ns(&self) -> u64 {
-        self.grammar_wait_ns
-    }
-
-    pub fn wait_ns(&self) -> u64 {
-        self.embedding_wait_ns().saturating_add(self.grammar_wait_ns)
     }
 }
 
@@ -147,32 +128,18 @@ mod tests {
     }
 
     #[test]
-    fn grammar_readiness_wait_decodes_separately_and_merges_with_embedding_wait() {
+    fn grammar_readiness_wait_decodes_single_interval() {
         let grammar_bytes: Vec<u8> = [500u64, 535, 540]
             .into_iter()
             .flat_map(u64::to_ne_bytes)
             .collect();
-        let grammar_only = ReadinessIntervals::decode_grammar_only(&grammar_bytes).unwrap();
-        assert_eq!(grammar_only.embedding_wait_ns(), 0);
-        assert_eq!(grammar_only.grammar_wait_ns(), 35);
-        assert_eq!(grammar_only.wait_ns(), 35);
+        assert_eq!(ReadinessIntervals::decode_single_wait_ns(&grammar_bytes).unwrap(), 35);
 
-        let mut combined = sample(&[[100, 112, 115]]).with_grammar_wait(40);
-        assert_eq!(combined.embedding_wait_ns(), 12);
-        assert_eq!(combined.grammar_wait_ns(), 40);
-        assert_eq!(combined.wait_ns(), 52);
-
-        let peer = sample(&[[1004, 1008, 1015]]).with_grammar_wait(25);
-        combined.merge(peer).unwrap();
-        assert_eq!(combined.embedding_wait_ns(), 8);
-        assert_eq!(combined.grammar_wait_ns(), 40);
-        assert_eq!(combined.wait_ns(), 48);
-
-        // Two intervals passed to decode_grammar_only must be rejected.
+        // Two intervals passed to decode_single_wait_ns must be rejected.
         let two_bytes: Vec<u8> = [10u64, 11, 12, 20, 21, 22]
             .into_iter()
             .flat_map(u64::to_ne_bytes)
             .collect();
-        assert!(ReadinessIntervals::decode_grammar_only(&two_bytes).is_err());
+        assert!(ReadinessIntervals::decode_single_wait_ns(&two_bytes).is_err());
     }
 }

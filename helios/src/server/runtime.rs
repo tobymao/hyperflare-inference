@@ -2488,7 +2488,8 @@ struct Worker<'a> {
     image_preparation_cursor: usize,
     can_toggle_grammar_in_place: bool,
     grammar_delivery: Option<Arc<crate::grammar_delivery::Controller>>,
-    async_grammar_covers_prefill: bool,
+    async_grammar_covers_standard: bool,
+    async_grammar_covers_scored: bool,
     store_outbound_in_flight: usize,
     offload_background_urgent: bool,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -2501,6 +2502,73 @@ struct Worker<'a> {
     cost_cache_retry_after: Option<std::time::Instant>,
     #[cfg(all(feature = "runtime-core", target_os = "linux"))]
     cost_cache_backoff: std::time::Duration,
+}
+
+fn async_grammar_coverage(manifest: &ExecutionManifest) -> (bool, bool) {
+    if manifest.grammar_delivery.is_none() {
+        return (false, false);
+    }
+    let has_terminal_prefill = manifest
+        .graphs
+        .iter()
+        .any(|g| g.kind == GraphKind::TerminalPrefill);
+    let has_async_decode = manifest.graphs.iter().any(|g| {
+        matches!(g.kind, GraphKind::Decode | GraphKind::Speculative) && g.grammar_delivery
+    });
+    let standard = has_async_decode
+        && manifest
+            .graphs
+            .iter()
+            .filter(|g| {
+                matches!(
+                    g.kind,
+                    GraphKind::TerminalPrefill
+                        | GraphKind::Resume
+                        | GraphKind::Decode
+                        | GraphKind::Speculative
+                ) || (g.kind == GraphKind::Prefill && !has_terminal_prefill)
+            })
+            .all(|g| g.grammar_delivery);
+    let scored = standard
+        && manifest
+            .graphs
+            .iter()
+            .filter(|g| g.kind == GraphKind::ScoredPrefill)
+            .all(|g| g.grammar_delivery);
+    (standard, scored)
+}
+
+fn reclaim_async_grammar(
+    controller: Option<&Arc<crate::grammar_delivery::Controller>>,
+    slot: usize,
+    generation: u64,
+) -> Result<crate::grammar::RequestGrammar> {
+    let controller = controller.ok_or_else(|| {
+        Error::execution(
+            ExecutionError::State,
+            "async grammar controller missing during slot reclamation",
+        )
+    })?;
+    let Some((evaluator, err)) = controller.take_slot(slot, generation)? else {
+        return Err(Error::execution(
+            ExecutionError::State,
+            "async grammar evaluator missing during slot reclamation",
+        ));
+    };
+    if let Some(error) = err {
+        return Err(error);
+    }
+    let mut grammar = evaluator
+        .into_any()
+        .downcast::<crate::grammar::RequestGrammar>()
+        .map_err(|_| {
+            Error::execution(
+                ExecutionError::State,
+                "async grammar evaluator had unexpected type during reclamation",
+            )
+        })?;
+    grammar.sync_mask()?;
+    Ok(*grammar)
 }
 
 fn close_store(store: Option<Box<dyn flare_selene::HostStore>>, shutdown: &mut Shutdown) {
@@ -2580,7 +2648,8 @@ impl<'a> Worker<'a> {
             can_toggle_grammar_in_place: config.speculative_widths.is_empty()
                 || sampling_graphs_bind_grammar_enabled(config),
             grammar_delivery: None,
-            async_grammar_covers_prefill: false,
+            async_grammar_covers_standard: false,
+            async_grammar_covers_scored: false,
             store_outbound_in_flight: 0,
             offload_background_urgent: false,
             #[cfg(all(feature = "runtime-core", target_os = "linux"))]
@@ -2663,23 +2732,9 @@ impl<'a> Worker<'a> {
             .grammar_delivery
             .as_ref()
             .map(|binding| Arc::clone(&binding.controller));
-        let has_terminal_prefill = executor
-            .manifest()
-            .graphs
-            .iter()
-            .any(|g| g.kind == GraphKind::TerminalPrefill);
-        self.async_grammar_covers_prefill = self.grammar_delivery.is_some()
-            && executor
-                .manifest()
-                .graphs
-                .iter()
-                .filter(|g| {
-                    matches!(
-                        g.kind,
-                        GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Resume
-                    ) || (g.kind == GraphKind::Prefill && !has_terminal_prefill)
-                })
-                .all(|g| g.grammar_delivery);
+        let (covers_standard, covers_scored) = async_grammar_coverage(executor.manifest());
+        self.async_grammar_covers_standard = covers_standard;
+        self.async_grammar_covers_scored = covers_scored;
         while !self.stop.load(Ordering::Acquire) {
             if self.sleeping_level().is_some() {
                 if self.sleep_step(executor)?.is_break() {
@@ -3716,12 +3771,16 @@ impl<'a> Worker<'a> {
                 matches!(ticket.state(), flare_selene::pool::LookupState::Pending)
             });
             let checkpoint_accounting = parked.as_ref().map(|parked| parked.checkpoint_accounting.clone());
-            let use_async_grammar = self.grammar_delivery.is_some()
+            let async_grammar_available = if incoming.prompt.prompt_logprobs {
+                self.async_grammar_covers_scored
+            } else {
+                self.async_grammar_covers_standard
+            };
+            let use_async_grammar = async_grammar_available
                 && incoming.prompt.grammar.is_some()
                 && incoming.one_shot_mask.is_none();
             let spec = incoming.spec();
-            let grammar_mask_active = incoming.prompt.grammar.is_some()
-                && (!use_async_grammar || !self.async_grammar_covers_prefill);
+            let grammar_mask_active = incoming.prompt.grammar.is_some() && !use_async_grammar;
             self.scheduler
                 .advance_to(super::observation::monotonic_ns())?;
             let mut moved_any = false;
@@ -4701,11 +4760,34 @@ impl<'a> Worker<'a> {
                     .request(active.request)?
                     .conditioned_window_ready()
                 {
-                    active.request = self.scheduler.resume_conditioned_window(active.request)?;
+                    let old_handle = active.request;
+                    let next_handle = self.scheduler.resume_conditioned_window(old_handle)?;
+                    active.request = next_handle;
                     self.admissions[slot]
                         .as_mut()
                         .ok_or("conditioned window lacks admission")?
-                        .handle = active.request;
+                        .handle = next_handle;
+                    if active.async_grammar {
+                        let rekey_result = match &self.grammar_delivery {
+                            Some(controller) => controller.rekey_slot(
+                                slot,
+                                old_handle.generation,
+                                next_handle.generation,
+                            ),
+                            None => Err(Error::execution(
+                                ExecutionError::State,
+                                "async grammar controller missing during conditioned-window resume",
+                            )),
+                        };
+                        if let Err(error) = rekey_result {
+                            active.async_grammar = false;
+                            active.incoming.fail(error);
+                            self.scheduler.cancel(next_handle)?;
+                            self.clear_active_slot(slot);
+                            progress = true;
+                            continue;
+                        }
+                    }
                     progress = true;
                 }
             }
@@ -4765,28 +4847,16 @@ impl<'a> Worker<'a> {
                                 }))
                         {
                             let cut = request.incoming.prompt.reasoning_cut.take().unwrap();
-                            if request.async_grammar
-                                && let Some(controller) = &self.grammar_delivery
-                            {
+                            if request.async_grammar {
                                 request.async_grammar = false;
-                                match controller.take_slot(slot, request.request.generation) {
-                                    Ok(Some((evaluator, err))) => {
-                                        if let Some(error) = err {
-                                            let handle = request.request;
-                                            request.incoming.fail(error);
-                                            self.scheduler.cancel(handle)?;
-                                            self.clear_active_slot(slot);
-                                            progress = true;
-                                            continue;
-                                        }
-                                        if let Ok(grammar) = evaluator
-                                            .into_any()
-                                            .downcast::<crate::grammar::RequestGrammar>()
-                                        {
-                                            request.incoming.prompt.grammar = Some(*grammar);
-                                        }
+                                match reclaim_async_grammar(
+                                    self.grammar_delivery.as_ref(),
+                                    slot,
+                                    request.request.generation,
+                                ) {
+                                    Ok(grammar) => {
+                                        request.incoming.prompt.grammar = Some(grammar);
                                     }
-                                    Ok(None) => {}
                                     Err(error) => {
                                         let handle = request.request;
                                         request.incoming.fail(error);
@@ -5043,18 +5113,18 @@ impl<'a> Worker<'a> {
         let mut reclaimed_grammar: Option<crate::grammar::RequestGrammar> = None;
         if let Some(active) = self.active[slot].as_mut()
             && active.async_grammar
-            && let Some(controller) = &self.grammar_delivery
         {
             active.async_grammar = false;
-            if let Some((evaluator, err)) = controller.take_slot(slot, handle.generation)? {
-                if let Some(error) = err {
-                    return Err(error);
-                }
-                if let Ok(mut grammar) =
-                    evaluator.into_any().downcast::<crate::grammar::RequestGrammar>()
-                {
-                    grammar.sync_mask()?;
-                    reclaimed_grammar = Some(*grammar);
+            match reclaim_async_grammar(
+                self.grammar_delivery.as_ref(),
+                slot,
+                handle.generation,
+            ) {
+                Ok(grammar) => reclaimed_grammar = Some(grammar),
+                Err(error) => {
+                    let active = self.clear_active_slot(slot).unwrap();
+                    active.incoming.fail(error);
+                    return Ok(());
                 }
             }
         }

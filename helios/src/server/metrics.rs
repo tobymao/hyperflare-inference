@@ -514,10 +514,15 @@ impl Metrics {
         }
         if let Some(intervals) = timing.readiness {
             self.replay_readiness_wait_ns
-                .fetch_add(intervals.embedding_wait_ns(), Ordering::Relaxed);
-            self.grammar_readiness_wait_ns
-                .fetch_add(intervals.grammar_wait_ns(), Ordering::Relaxed);
+                .fetch_add(intervals.wait_ns(), Ordering::Relaxed);
             self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
+        }
+        if let Some(grammar_wait) = timing.grammar_wait_ns {
+            self.grammar_readiness_wait_ns
+                .fetch_add(grammar_wait, Ordering::Relaxed);
+            if timing.readiness.is_none() {
+                self.replay_readiness_samples.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 
@@ -2580,11 +2585,10 @@ fn grammar_readiness_wait_renders_separately_from_embedding_readiness_wait() {
         .into_iter()
         .flat_map(u64::to_ne_bytes)
         .collect();
-    let readiness = crate::execution::ReadinessIntervals::decode(&raw)
-        .unwrap()
-        .with_grammar_wait(42);
+    let readiness = crate::execution::ReadinessIntervals::decode(&raw).unwrap();
     let timing = crate::execution::ExecutionTiming {
         readiness: Some(readiness),
+        grammar_wait_ns: Some(42),
         ..Default::default()
     };
     metrics.replay_completed(1_000, timing, 0);

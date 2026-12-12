@@ -225,16 +225,36 @@ fn validate_grammar_delivery_topology(
     cores: &[Core],
     cluster: Option<&ClusterRank>,
 ) -> Result<()> {
+    fn grammar_delivery(core: &Core) -> Option<&protobuf::wire::GrammarDelivery> {
+        core.execution
+            .as_ref()
+            .and_then(|execution| execution.grammar_delivery.as_ref())
+    }
     if let Some(cluster) = cluster
         && cluster.rank != 0
-        && cores.iter().any(|core| {
-            core.execution
-                .as_ref()
-                .is_some_and(|execution| execution.grammar_delivery.is_some())
-        })
+        && cores.iter().any(|core| grammar_delivery(core).is_some())
     {
         return Err(invalid(
-            "multi-host grammar_delivery is supported only on rank 0 (replicated sampling)",
+            "multi-rank grammar_delivery is supported only on rank 0 (replicated sampling)",
+        ));
+    }
+    if cores.len() > 1
+        && cores[1..]
+            .iter()
+            .any(|core| grammar_delivery(core).is_some())
+    {
+        return Err(invalid(
+            "multi-rank grammar_delivery is supported only on rank 0 (replicated sampling)",
+        ));
+    }
+    if (cores.len() > 1 || cluster.is_some())
+        && cores
+            .iter()
+            .filter_map(grammar_delivery)
+            .any(|gd| gd.vocab_word_offset > 0)
+    {
+        return Err(invalid(
+            "multi-rank grammar_delivery requires vocab_word_offset = 0 (replicated sampling)",
         ));
     }
     Ok(())
@@ -4787,5 +4807,90 @@ mod identity_tests {
         assert!(resolve_wake_tuning_graphs(&oob, &names, &executables, &allocations).is_empty());
 
         assert!(resolve_wake_tuning_graphs(&exec, &names, &executables[..1], &allocations).is_empty());
+    }
+
+    #[test]
+    fn grammar_delivery_topology_rejects_peer_ranks_and_multi_rank_sharding() {
+        let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
+            resources: std::collections::HashMap::new(),
+            events: vec![],
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: Some(protobuf::wire::Execution {
+                grammar_delivery: gd,
+                ..Default::default()
+            }),
+            context: super::super::format::Context::default(),
+            strided_initializers: vec![],
+            external_extents: vec![],
+        };
+        let replicated_gd = protobuf::wire::GrammarDelivery {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 0,
+        };
+        let mut sharded_gd = replicated_gd.clone();
+        sharded_gd.vocab_word_offset = 4;
+
+        // Single-rank sharded or replicated succeeds.
+        validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
+            .unwrap();
+        validate_grammar_delivery_topology(&[make_core(Some(sharded_gd.clone()))], None).unwrap();
+
+        // Single-host multi-GPU TP: rank-0-only replicated succeeds; peer grammar_delivery fails;
+        // rank-0 vocab_word_offset > 0 fails.
+        validate_grammar_delivery_topology(
+            &[make_core(Some(replicated_gd.clone())), make_core(None)],
+            None,
+        )
+        .unwrap();
+        assert!(validate_grammar_delivery_topology(
+            &[
+                make_core(Some(replicated_gd.clone())),
+                make_core(Some(replicated_gd.clone())),
+            ],
+            None,
+        )
+        .is_err());
+        assert!(validate_grammar_delivery_topology(
+            &[make_core(Some(sharded_gd.clone())), make_core(None)],
+            None,
+        )
+        .is_err());
+
+        // Multi-host cluster: rank 0 replicated succeeds; rank 1 or sharded rank 0 fails.
+        let rank0 = ClusterRank {
+            world: 2,
+            rank: 0,
+            export_id: "cluster-export".into(),
+        };
+        let rank1 = ClusterRank {
+            world: 2,
+            rank: 1,
+            export_id: "cluster-export".into(),
+        };
+        validate_grammar_delivery_topology(
+            &[make_core(Some(replicated_gd.clone()))],
+            Some(&rank0),
+        )
+        .unwrap();
+        assert!(
+            validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
+                .is_err()
+        );
+        assert!(
+            validate_grammar_delivery_topology(&[make_core(Some(sharded_gd))], Some(&rank0))
+                .is_err()
+        );
     }
 }

@@ -1356,8 +1356,10 @@ impl RequestScheduler {
     }
 
     pub(super) fn eligible(&self, request: &LiveRequest) -> bool {
+        let Some(kind) = self.request_kind(request) else {
+            return false;
+        };
         if request.window_snapshot_ready
-            || self.request_kind(request).is_none()
             || (request.phase == RequestPhase::Vision && !request.conditioned_inputs_ready)
         {
             return false;
@@ -1371,17 +1373,7 @@ impl RequestScheduler {
                     && request.scheduled_consumed < request.prompt_tokens as u64))
                 && request.pending < 2
                 && (!request.grammar_constrained
-                    || (request.phase == RequestPhase::Decode
-                        && self.decode_uses_async_grammar(request))
-                    || (request.phase == RequestPhase::Prefill
-                        && request.async_grammar
-                        && self
-                            .capabilities
-                            .async_grammar_graphs
-                            .iter()
-                            .any(|&(kind, ..)| {
-                                matches!(kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
-                            }))))
+                    || self.has_async_grammar_graph(request, kind, 1)))
         {
             return false;
         }

@@ -1703,10 +1703,38 @@ fn unanchored_regex(pat: &str) -> String {
     out
 }
 
+fn extract_leading_inline_flags(pat: &str) -> (&str, &str) {
+    let mut rest = pat;
+    let mut prefix_len = 0usize;
+    while let Some(after_open) = rest.strip_prefix("(?") {
+        let Some(end) = after_open.find(')') else {
+            break;
+        };
+        let flags = &after_open[..end];
+        if flags.is_empty()
+            || !flags
+                .bytes()
+                .all(|b| matches!(b, b'i' | b'm' | b's' | b'u' | b'U' | b'x' | b'R' | b'-'))
+        {
+            break;
+        }
+        prefix_len += 2 + end + 1;
+        rest = &after_open[end + 1..];
+    }
+    (&pat[..prefix_len], rest)
+}
+
 fn anchored_full_string_regex(pat: &str) -> String {
     // Wrap full-string custom tool regexes with \A...\z for JSON Schema
-    // SearchRegex, stripping redundant top-level ^/\A and $/\z per branch.
-    let mut out = String::from(r"\A(?:");
+    // SearchRegex, preserving leading inline flags across top-level
+    // alternatives and stripping redundant top-level ^/\A and $/\z per branch.
+    let (leading_flags, pat) = extract_leading_inline_flags(pat);
+    let mut out = if leading_flags.is_empty() {
+        String::from(r"\A(?:")
+    } else {
+        format!(r"\A(?:{leading_flags}(?:")
+    };
+    let header_len = out.len();
     let mut start = 0;
     let (mut depth, mut class, mut escape) = (0usize, false, false);
     let mut append = |branch: &str| {
@@ -1733,7 +1761,7 @@ fn anchored_full_string_regex(pat: &str) -> String {
                 break;
             }
         }
-        if out.len() > 5 {
+        if out.len() > header_len {
             out.push('|');
         }
         out.push_str("(?:");
@@ -1759,7 +1787,11 @@ fn anchored_full_string_regex(pat: &str) -> String {
         }
     }
     append(&pat[start..]);
-    out.push_str(r")\z");
+    if leading_flags.is_empty() {
+        out.push_str(r")\z");
+    } else {
+        out.push_str(r"))\z");
+    }
     out
 }
 
@@ -7306,5 +7338,46 @@ eof_line: \"*** End of File\" LF
             rg.advance(id).unwrap();
         }
         rg.advance(256).unwrap();
+    }
+
+    #[test]
+    fn anchored_full_string_regex_preserves_leading_inline_flags_across_alternatives() {
+        let anchored = anchored_full_string_regex("(?i)a|b");
+        assert_eq!(anchored, r"\A(?:(?i)(?:(?:a)|(?:b)))\z");
+
+        let tokenizer = crate::grammar::tests::byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 288, &[256], &[]).unwrap();
+        let schema = json!({ "type": "string", "pattern": anchored });
+        for valid in ["\"a\"", "\"A\"", "\"b\"", "\"B\""] {
+            let mut rg = compiler.compile_json_schema(&schema).unwrap();
+            for b in valid.bytes() {
+                rg.advance(u32::from(b)).unwrap();
+            }
+            rg.advance(256).unwrap();
+        }
+        for invalid in ["\"c\"", "\"ab\""] {
+            let mut rg = compiler.compile_json_schema(&schema).unwrap();
+            let mut rejected = false;
+            for b in invalid.bytes() {
+                if rg.advance(u32::from(b)).is_err() {
+                    rejected = true;
+                    break;
+                }
+            }
+            if !rejected {
+                rejected = rg.advance(256).is_err();
+            }
+            assert!(rejected, "{invalid} should be rejected");
+        }
+
+        // Scoped flag group (?i:a)|b must remain scoped to the first branch only.
+        let scoped = anchored_full_string_regex("(?i:a)|b");
+        assert_eq!(scoped, r"\A(?:(?:(?i:a))|(?:b))\z");
+        let scoped_schema = json!({ "type": "string", "pattern": scoped });
+        let mut rg = compiler.compile_json_schema(&scoped_schema).unwrap();
+        rg.advance(u32::from(b'"')).unwrap();
+        assert!(rg.allows(u32::from(b'A')));
+        assert!(rg.allows(u32::from(b'b')));
+        assert!(!rg.allows(u32::from(b'B')));
     }
 }

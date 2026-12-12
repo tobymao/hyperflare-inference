@@ -35,7 +35,7 @@ pub(super) fn gpu_sample_ns(timing: ExecutionTiming) -> Option<u64> {
         .flatten()
         .max()
         .filter(|n| *n > 0)
-        .map(|raw| raw.saturating_sub(timing.readiness.map_or(0, |intervals| intervals.wait_ns())))
+        .map(|raw| raw.saturating_sub(timing.readiness_wait_ns()))
         .filter(|&s| s > 0)
 }
 
@@ -2944,7 +2944,7 @@ mod tests {
         gpu_ns[0] = Some(550_000);
         costs.observe(
             &step_b1,
-            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None },
+            ExecutionTiming { gpu_ns, wall_ns: 550_000, queued: false, readiness: None, grammar_wait_ns: None },
         );
         assert_eq!(
             costs.measured_duration(GraphKind::Snapshot, 1),
@@ -2994,6 +2994,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             }
         };
 
@@ -3099,6 +3100,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             }
         };
 
@@ -3185,7 +3187,7 @@ mod tests {
     fn make_test_timing(ns: u64) -> crate::execution::ExecutionTiming {
         let mut gpu_ns = [None; 16];
         gpu_ns[0] = Some(ns);
-        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None }
+        crate::execution::ExecutionTiming { gpu_ns, wall_ns: ns, queued: false, readiness: None, grammar_wait_ns: None }
     }
 
     #[test]
@@ -3910,6 +3912,7 @@ mod tests {
                 wall_ns: ns,
                 queued: false,
                 readiness: None,
+                grammar_wait_ns: None,
             }
         };
 

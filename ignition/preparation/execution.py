@@ -724,7 +724,14 @@ class PreparedExecution(PreparedGraphBundle):
                         f"graph {name!r} declared grammar_delivery=True without waiting on {gd.ready_event!r}"
                     )
                 if waited and not sig.grammar_delivery:
-                    if sig.kind not in ("prefill", "terminal_prefill", "decode", "resume", "speculative"):
+                    if sig.kind not in (
+                        "prefill",
+                        "terminal_prefill",
+                        "scored_prefill",
+                        "decode",
+                        "resume",
+                        "speculative",
+                    ):
                         raise ValueError(
                             f"non-text-forward graph {name!r} ({sig.kind}) cannot wait on "
                             f"grammar readiness event {gd.ready_event!r}"
