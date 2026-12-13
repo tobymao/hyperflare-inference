@@ -4687,21 +4687,31 @@ impl RequestScheduler {
         }
     }
 
-    /// Toggles device-side grammar enforcement for an active request with no pending GPU work.
-    pub fn set_grammar_constrained(
-        &mut self,
+    fn ensure_grammar_mode_mutable(
+        &self,
         handle: RequestHandle,
-        constrained: bool,
+        message: &'static str,
     ) -> Result<()> {
         let request = self.request(handle)?;
         if request.pending != 0
             || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
             || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
         {
-            return Err(
-                "grammar constraint mode requires a live request with no pending GPU work".into(),
-            );
+            return Err(message.into());
         }
+        Ok(())
+    }
+
+    /// Toggles device-side grammar enforcement for an active request with no pending GPU work.
+    pub fn set_grammar_constrained(
+        &mut self,
+        handle: RequestHandle,
+        constrained: bool,
+    ) -> Result<()> {
+        self.ensure_grammar_mode_mutable(
+            handle,
+            "grammar constraint mode requires a live request with no pending GPU work",
+        )?;
         self.request_mut(handle)?.grammar_constrained = constrained;
         Ok(())
     }
@@ -4712,15 +4722,10 @@ impl RequestScheduler {
         handle: RequestHandle,
         async_enabled: bool,
     ) -> Result<()> {
-        let request = self.request(handle)?;
-        if request.pending != 0
-            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
-            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
-        {
-            return Err(
-                "grammar delivery mode requires a live request with no pending GPU work".into(),
-            );
-        }
+        self.ensure_grammar_mode_mutable(
+            handle,
+            "grammar delivery mode requires a live request with no pending GPU work",
+        )?;
         self.request_mut(handle)?.async_grammar = async_enabled;
         Ok(())
     }

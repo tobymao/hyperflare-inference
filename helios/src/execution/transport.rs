@@ -1634,17 +1634,7 @@ impl GraphExecutor {
                         )?;
                     }
                 }
-                let engram_tables = self.manifest.engram.as_ref().map_or(0, |b| b.events.len());
-                let readiness_plan = ReadinessReadbackPlan::for_graph(
-                    graph.kind,
-                    graph.grammar_delivery,
-                    engram_tables,
-                    self.manifest.grammar_delivery.is_some(),
-                    self.manifest
-                        .grammar_delivery
-                        .as_ref()
-                        .and_then(|b| b.controller.descriptor().readiness_interval),
-                );
+                let readiness_plan = Self::readiness_plan(&self.manifest, graph);
                 if readiness_plan.downloads_readiness() {
                     if let Some(readback) = &frame.readiness {
                         let buffer = self.manifest.buffer("readiness_timestamps")?;
@@ -1849,17 +1839,7 @@ impl GraphExecutor {
             *slot = update_duration_estimate(*slot, elapsed_ns);
         }
         let graph_desc = &self.manifest.graphs[pending.graph_index];
-        let engram_tables = self.manifest.engram.as_ref().map_or(0, |b| b.events.len());
-        let readiness_plan = ReadinessReadbackPlan::for_graph(
-            graph_desc.kind,
-            graph_desc.grammar_delivery,
-            engram_tables,
-            self.manifest.grammar_delivery.is_some(),
-            self.manifest
-                .grammar_delivery
-                .as_ref()
-                .and_then(|b| b.controller.descriptor().readiness_interval),
-        );
+        let readiness_plan = Self::readiness_plan(&self.manifest, graph_desc);
         // SAFETY: The frame's transfer event completed before decoding its retained readback.
         let readiness_bytes = frame
             .readiness
@@ -1948,6 +1928,23 @@ impl GraphExecutor {
                 None
             },
         }))
+    }
+
+    fn readiness_plan(
+        manifest: &ExecutionManifest,
+        graph: &GraphDescriptor,
+    ) -> ReadinessReadbackPlan {
+        let engram_tables = manifest.engram.as_ref().map_or(0, |b| b.events.len());
+        ReadinessReadbackPlan::for_graph(
+            graph.kind,
+            graph.grammar_delivery,
+            engram_tables,
+            manifest.grammar_delivery.is_some(),
+            manifest
+                .grammar_delivery
+                .as_ref()
+                .and_then(|b| b.controller.descriptor().readiness_interval),
+        )
     }
 
     /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.

@@ -224,10 +224,9 @@ Each rank's `GrammarDelivery` descriptor names:
 - `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
   packed 32-bit little-bit-order vocabulary masks (starting at
   `vocab_word_offset`, field 9, for sharded sampling; `0` for replicated
-  sampling). Multi-rank single-host and multi-host serving currently supports
-  `Execution.grammar_delivery` only on rank 0 with `vocab_word_offset = 0`
-  (replicated sampling); non-rank-0 descriptors and multi-rank
-  `vocab_word_offset > 0` are rejected at load time.
+  sampling). `Execution.grammar_delivery` is supported only on single-rank
+  cores; multi-rank single-host and multi-host topologies reject it at load
+  time.
 - `ready_event` (field 4): a named external CUDA event awaited inside each
   participating graph before logit masking (`ignition/components/grammar_delivery.py`).
 - `max_packed_rows` (field 5, `>= 1`), `mask_words` (field 6, `>= 1`),

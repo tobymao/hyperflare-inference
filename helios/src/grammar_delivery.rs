@@ -246,7 +246,7 @@ pub(crate) struct DecodedLaneSpan {
     pub draft_count: usize,
 }
 
-/// Validate mailbox slice length and decode clamped header counts without heap allocation.
+/// Validate mailbox slice length and decode header counts without heap allocation.
 pub(crate) fn decode_mailbox_header(
     words: &[i64],
     request_capacity: usize,
@@ -257,8 +257,11 @@ pub(crate) fn decode_mailbox_header(
     if words.len() < required {
         return None;
     }
-    let lane_count = usize::try_from(words[0]).unwrap_or(0).min(request_capacity);
-    let packed_rows = usize::try_from(words[1]).unwrap_or(0).min(max_packed_rows);
+    let lane_count = usize::try_from(words[0]).ok()?;
+    let packed_rows = usize::try_from(words[1]).ok()?;
+    if lane_count > request_capacity || packed_rows > max_packed_rows {
+        return None;
+    }
     let stride = lane_stride_words(commit_token_capacity)?;
     Some(DecodedMailboxHeader {
         lane_count,
@@ -351,7 +354,10 @@ pub fn decode_mailbox_lanes(
             request_capacity,
             commit_token_capacity,
         ) else {
-            continue;
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "malformed or out-of-bounds grammar mailbox lane record",
+            ));
         };
         let mut last_emitted = Vec::with_capacity(span.emitted_count);
         for &raw in &words[span.emitted_start..span.emitted_start + span.emitted_count] {
@@ -454,7 +460,10 @@ fn decode_mailbox_into_scratch(
             request_capacity,
             commit_token_capacity,
         ) else {
-            continue;
+            return Err(Error::execution(
+                ExecutionError::Completion,
+                "malformed or out-of-bounds grammar mailbox lane record",
+            ));
         };
         let emitted_start = scratch.emitted.len();
         for &raw in &words[span.emitted_start..span.emitted_start + span.emitted_count] {
@@ -977,7 +986,7 @@ enum Command {
     Take {
         slot: usize,
         generation: u64,
-        reply: mpsc::SyncSender<Option<(Box<dyn GrammarEvaluator>, Option<Error>)>>,
+        reply: mpsc::SyncSender<(Option<(Box<dyn GrammarEvaluator>, Option<Error>)>, bool)>,
     },
     ProcessFrame(FrameJob),
     Shutdown,
@@ -991,6 +1000,7 @@ pub struct Controller {
     unconstrained_index: Option<PinnedHost>,
     frames: Mutex<FrameTable>,
     step_hints: Mutex<HashMap<u64, usize>>,
+    slot_generations: Mutex<[u64; REQUEST_LANES]>,
     active_slots: AtomicU64,
     cancelled: Arc<AtomicBool>,
     sender: Mutex<Option<mpsc::Sender<Command>>>,
@@ -1075,6 +1085,7 @@ impl Controller {
             unconstrained_index: Some(unconstrained_index),
             frames: Mutex::new(FrameTable::default()),
             step_hints: Mutex::new(HashMap::new()),
+            slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
             cancelled,
             sender: Mutex::new(Some(sender)),
@@ -1117,6 +1128,7 @@ impl Controller {
             unconstrained_index: None,
             frames: Mutex::new(FrameTable::default()),
             step_hints: Mutex::new(HashMap::new()),
+            slot_generations: Mutex::new([0; REQUEST_LANES]),
             active_slots: AtomicU64::new(0),
             cancelled,
             sender: Mutex::new(Some(sender)),
@@ -1150,13 +1162,27 @@ impl Controller {
                 "invalid slot or generation for grammar delivery registration",
             ));
         }
+        let mut gens = self
+            .slot_generations
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_gen = gens[slot];
+        gens[slot] = generation;
         self.active_slots
             .fetch_or(1u64 << slot, Ordering::Release);
-        self.send(Command::Register {
+        if let Err(error) = self.send(Command::Register {
             slot,
             generation,
             evaluator,
-        })
+        }) {
+            gens[slot] = prev_gen;
+            if prev_gen == 0 {
+                self.active_slots
+                    .fetch_and(!(1u64 << slot), Ordering::Release);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Atomically advance a registered slot's generation (for example, across a conditioned-window
@@ -1180,22 +1206,50 @@ impl Controller {
             new_generation,
             reply: reply_tx,
         }) {
-            self.active_slots
-                .fetch_and(!(1u64 << slot), Ordering::Release);
+            let mut gens = self
+                .slot_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if gens[slot] == old_generation {
+                gens[slot] = 0;
+                self.active_slots
+                    .fetch_and(!(1u64 << slot), Ordering::Release);
+            }
             return Err(error);
         }
         match reply_rx.recv() {
-            Ok(Ok(())) => Ok(()),
+            Ok(Ok(())) => {
+                let mut gens = self
+                    .slot_generations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                gens[slot] = new_generation;
+                self.active_slots
+                    .fetch_or(1u64 << slot, Ordering::Release);
+                Ok(())
+            }
             Ok(Err((error, cleared))) => {
                 if cleared {
+                    let mut gens = self
+                        .slot_generations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    gens[slot] = 0;
                     self.active_slots
                         .fetch_and(!(1u64 << slot), Ordering::Release);
                 }
                 Err(error)
             }
             Err(error) => {
-                self.active_slots
-                    .fetch_and(!(1u64 << slot), Ordering::Release);
+                let mut gens = self
+                    .slot_generations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if gens[slot] == old_generation {
+                    gens[slot] = 0;
+                    self.active_slots
+                        .fetch_and(!(1u64 << slot), Ordering::Release);
+                }
                 Err(ExecutionError::Worker(Failure::caused_by(
                     "flare-grammar worker exited during slot generation rekey",
                     error,
@@ -1228,8 +1282,15 @@ impl Controller {
     /// Drop the slot's registered grammar evaluator once the request retires.
     pub fn unregister_slot(&self, slot: usize, generation: u64) {
         if slot < self.request_capacity {
-            self.active_slots
-                .fetch_and(!(1u64 << slot), Ordering::Release);
+            let mut gens = self
+                .slot_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if gens[slot] == generation {
+                gens[slot] = 0;
+                self.active_slots
+                    .fetch_and(!(1u64 << slot), Ordering::Release);
+            }
             let _ = self.send(Command::Unregister { slot, generation });
         }
     }
@@ -1244,21 +1305,55 @@ impl Controller {
         if slot >= self.request_capacity {
             return Ok(None);
         }
-        self.active_slots
-            .fetch_and(!(1u64 << slot), Ordering::Release);
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        self.send(Command::Take {
+        if let Err(error) = self.send(Command::Take {
             slot,
             generation,
             reply: reply_tx,
-        })?;
-        reply_rx.recv().map_err(|error| {
-            ExecutionError::Worker(Failure::caused_by(
-                "flare-grammar worker exited during slot reclamation",
-                error,
-            ))
-            .into()
-        })
+        }) {
+            let mut gens = self
+                .slot_generations
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if gens[slot] == generation {
+                gens[slot] = 0;
+                self.active_slots
+                    .fetch_and(!(1u64 << slot), Ordering::Release);
+            }
+            return Err(error);
+        }
+        match reply_rx.recv() {
+            Ok((taken, slot_empty)) => {
+                if slot_empty {
+                    let mut gens = self
+                        .slot_generations
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if gens[slot] == generation || taken.is_some() {
+                        gens[slot] = 0;
+                        self.active_slots
+                            .fetch_and(!(1u64 << slot), Ordering::Release);
+                    }
+                }
+                Ok(taken)
+            }
+            Err(error) => {
+                let mut gens = self
+                    .slot_generations
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if gens[slot] == generation {
+                    gens[slot] = 0;
+                    self.active_slots
+                        .fetch_and(!(1u64 << slot), Ordering::Release);
+                }
+                Err(ExecutionError::Worker(Failure::caused_by(
+                    "flare-grammar worker exited during slot reclamation",
+                    error,
+                ))
+                .into())
+            }
+        }
     }
 
     /// Supply the exact upper bound on constrained packed rows for `sequence` right before
@@ -1380,7 +1475,8 @@ fn run_grammar_worker(
                     .then(|| slots[slot].take())
                     .flatten()
                     .map(|entry| (entry.evaluator, entry.error));
-                let _ = reply.send(taken);
+                let slot_empty = slots.get(slot).is_none_or(Option::is_none);
+                let _ = reply.send((taken, slot_empty));
             }
             Command::ProcessFrame(job) => {
                 if let Some(frames) = staging.as_ref() {
@@ -2161,14 +2257,86 @@ mod tests {
         controller.rekey_slot(1, 7, 8).unwrap();
         assert_eq!(controller.active_slot_mask(), 1u64 << 1);
 
-        // Old generation no longer matches take_slot; new generation succeeds.
+        // Stale generation calls preserve the live slot's active bit.
         assert!(controller.take_slot(1, 7).unwrap().is_none());
+        assert_eq!(controller.active_slot_mask(), 1u64 << 1);
+        controller.unregister_slot(1, 7);
+        assert_eq!(controller.active_slot_mask(), 1u64 << 1);
+
+        // Matching generation succeeds and clears the active bit.
         let taken = controller.take_slot(1, 8).unwrap();
         assert!(taken.is_some());
         assert_eq!(controller.active_slot_mask(), 0);
 
         // Missing slot fails rekey.
         assert!(controller.rekey_slot(1, 8, 9).is_err());
+
+        // Failed register_slot on a closed worker rolls back the active slot bit.
+        if let Some(sender) = controller
+            .sender
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = sender.send(Command::Shutdown);
+        }
+        let eval_closed = DeterministicSequenceEvaluator {
+            allowed_sequence: vec![1],
+            pos: 0,
+            fail_at: None,
+        };
+        assert!(controller.register_slot(2, 1, Box::new(eval_closed)).is_err());
+        assert_eq!(controller.active_slot_mask(), 0);
+    }
+
+    #[test]
+    fn malformed_mailbox_lane_and_header_fail_closed_instead_of_skipping() {
+        let req_cap = 4;
+        let commit_cap = 8;
+        let max_rows = 19;
+        let total = mailbox_words(req_cap, commit_cap).unwrap();
+        let stride = lane_stride_words(commit_cap).unwrap();
+        let mut scratch = WorkerScratch::default();
+
+        // Out-of-bounds lane row span (row_end = 24 > packed_rows = 19) returns Err
+        // instead of silently skipping the lane and leaving row_mask_index at -1.
+        let mut oob_lane = vec![0i64; total];
+        oob_lane[0] = 2; // 2 active lanes
+        oob_lane[1] = 19; // packed_rows
+        let b0 = MAILBOX_HEADER_WORDS;
+        oob_lane[b0] = 0; // slot 0
+        oob_lane[b0 + 1] = 1; // generation
+        oob_lane[b0 + 2] = 0; // row_offset
+        oob_lane[b0 + 3] = 6; // row_count
+        let b1 = MAILBOX_HEADER_WORDS + stride;
+        oob_lane[b1] = 1; // slot 1
+        oob_lane[b1 + 1] = 1; // generation
+        oob_lane[b1 + 2] = 18; // row_offset
+        oob_lane[b1 + 3] = 6; // row_count -> row_end = 24 > 19
+        assert!(
+            decode_mailbox_into_scratch(&oob_lane, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
+        assert!(decode_mailbox_lanes(&oob_lane, req_cap, max_rows, commit_cap).is_err());
+
+        // Header packed_rows > max_packed_rows also returns Err.
+        let mut oob_header = oob_lane.clone();
+        oob_header[0] = 1;
+        oob_header[1] = 24;
+        assert!(
+            decode_mailbox_into_scratch(&oob_header, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
+
+        // Out-of-bounds slot returns Err.
+        let mut bad_slot = oob_lane;
+        bad_slot[b1] = req_cap as i64;
+        bad_slot[b1 + 2] = 6;
+        bad_slot[b1 + 3] = 2;
+        assert!(
+            decode_mailbox_into_scratch(&bad_slot, req_cap, max_rows, commit_cap, &mut scratch)
+                .is_err()
+        );
     }
 }
 

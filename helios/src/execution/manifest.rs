@@ -267,11 +267,7 @@ impl GraphDescriptor {
     pub fn sampling_rows(&self) -> usize {
         match self.kind {
             GraphKind::Speculative => self.packed_tokens(),
-            GraphKind::Mixed => 1usize.saturating_add(
-                self.batch_capacity
-                    .saturating_sub(1)
-                    .saturating_mul(self.token_capacity),
-            ),
+            GraphKind::Mixed => self.batch_capacity.saturating_mul(self.token_capacity),
             GraphKind::Prefill
             | GraphKind::TerminalPrefill
             | GraphKind::ScoredPrefill
@@ -698,6 +694,14 @@ impl ExecutionManifest {
                 return Err(Error::execution(
                     ExecutionError::Manifest,
                     "grammar delivery readiness_interval exceeds readiness_timestamps width",
+                ));
+            }
+            if let Some(engram) = &self.engram
+                && (interval != engram.events.len() || total_intervals != engram.events.len() + 1)
+            {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    "grammar delivery readiness_interval must follow all engram readiness intervals without overlap",
                 ));
             }
         }

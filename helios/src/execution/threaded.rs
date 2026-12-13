@@ -952,18 +952,11 @@ impl ThreadedExecutor {
                 "persistent workers are only supported on single-rank cores",
             ));
         }
-        if ranks.iter().any(|rank| rank.grammar_delivery.is_some()) {
-            return Err(invalid(
-                "multi-rank grammar_delivery is supported only on rank 0 (replicated sampling)",
-            ));
-        }
-        if manifest
-            .grammar_delivery
-            .as_ref()
-            .is_some_and(|gd| gd.controller.descriptor().vocab_word_offset > 0)
+        if manifest.grammar_delivery.is_some()
+            || ranks.iter().any(|rank| rank.grammar_delivery.is_some())
         {
             return Err(invalid(
-                "multi-rank grammar_delivery requires vocab_word_offset = 0 (replicated sampling)",
+                "grammar_delivery is only supported on single-rank cores",
             ));
         }
         for rank in &ranks {
@@ -1977,19 +1970,6 @@ fn rank_loop<E: ThreadedRankEngine>(
     }
 }
 
-fn is_rank0_only_grammar_buffer(manifest: &ExecutionManifest, name: &str) -> bool {
-    let Some(gd) = manifest.grammar_delivery.as_ref() else {
-        return false;
-    };
-    let desc = gd.controller.descriptor();
-    name == desc.mailbox_buffer
-        || name == desc.row_mask_index_buffer
-        || name == desc.masks_buffer
-        || (name == "readiness_timestamps"
-            && manifest.engram.is_none()
-            && desc.readiness_interval.is_some())
-}
-
 fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     match (&a.engram, &b.engram) {
         // Partitioned tables have independent delivery groups, each numbered from zero.
@@ -2021,26 +2001,16 @@ fn same_layout(a: &ExecutionManifest, b: &ExecutionManifest) -> bool {
     {
         return false;
     }
-    let a_buffers: Vec<_> = a
-        .buffers
-        .iter()
-        .filter(|buf| !is_rank0_only_grammar_buffer(a, &buf.name))
-        .collect();
-    let b_buffers: Vec<_> = b
-        .buffers
-        .iter()
-        .filter(|buf| !is_rank0_only_grammar_buffer(b, &buf.name))
-        .collect();
     a.completion_token_capacity == b.completion_token_capacity
         && a.max_active == b.max_active
         && a.input_frame_bytes == b.input_frame_bytes
-        && a_buffers.len() == b_buffers.len()
+        && a.buffers.len() == b.buffers.len()
         && a.tuning_graphs.len() == b.tuning_graphs.len()
         && a.tuning_graphs.iter().zip(&b.tuning_graphs).all(|(a, b)| {
             a.name == b.name && a.outputs == b.outputs && a.status_buffer == b.status_buffer
         })
         && a.graphs.len() == b.graphs.len()
-        && a_buffers.iter().zip(&b_buffers).all(|(a, b)| {
+        && a.buffers.iter().zip(&b.buffers).all(|(a, b)| {
             a.name == b.name
                 && a.dtype == b.dtype
                 && a.nbytes == b.nbytes
@@ -2087,7 +2057,7 @@ mod tests {
     }
 
     #[test]
-    fn rank_layout_allows_rank0_only_grammar_delivery_buffers_and_rejects_peer_grammar_delivery() {
+    fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
         let make_binding = |vocab_word_offset: usize| {
             let controller = crate::grammar_delivery::Controller::new_for_test(
                 crate::grammar_delivery::Descriptor {
@@ -2111,62 +2081,33 @@ mod tests {
             }
         };
 
-        let mut rank0 = super::super::tests::manifest();
-        let rank1 = rank0.clone();
-        rank0.grammar_delivery = Some(make_binding(0));
-        rank0.buffers.push(crate::execution::BufferDescriptor {
-            name: "grammar_proposal_mailbox".into(),
-            dtype: crate::execution::Dtype::Int64,
-            address: 0x1000,
-            nbytes: crate::grammar_delivery::mailbox_bytes(4, 8).unwrap(),
-            shape: vec![crate::grammar_delivery::mailbox_words(4, 8).unwrap()],
-            strides: vec![1],
-        });
-        rank0.buffers.push(crate::execution::BufferDescriptor {
-            name: "grammar_row_mask_index".into(),
-            dtype: crate::execution::Dtype::Int32,
-            address: 0x2000,
-            nbytes: 8 * 4,
-            shape: vec![8],
-            strides: vec![1],
-        });
-        rank0.buffers.push(crate::execution::BufferDescriptor {
-            name: "grammar_masks".into(),
-            dtype: crate::execution::Dtype::Int32,
-            address: 0x3000,
-            nbytes: 8 * 4 * 4,
-            shape: vec![8, 4],
-            strides: vec![4, 1],
-        });
-        rank0.buffers.push(crate::execution::BufferDescriptor {
-            name: "readiness_timestamps".into(),
-            dtype: crate::execution::Dtype::Int64,
-            address: 0x4000,
-            nbytes: 2 * 24,
-            shape: vec![2, 3],
-            strides: vec![3, 1],
-        });
+        let base = super::super::tests::manifest();
 
-        // Rank 0 may carry rank-0-only grammar delivery buffers without breaking same_layout.
-        assert!(same_layout(&rank0, &rank1));
+        // Rank 0 declaring grammar_delivery (replicated or sharded) is rejected.
+        let mut rank0_replicated = base.clone();
+        rank0_replicated.grammar_delivery = Some(make_binding(0));
+        let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
+            .err()
+            .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
+            .to_string();
+        assert!(err.contains("single-rank"), "{err}");
 
-        // ThreadedExecutor::new must reject peer ranks declaring grammar_delivery.
-        let mut peer_with_gd = rank1.clone();
+        let mut rank0_sharded = base.clone();
+        rank0_sharded.grammar_delivery = Some(make_binding(4));
+        let err = unsafe { ThreadedExecutor::new(rank0_sharded, vec![base.clone()]) }
+            .err()
+            .expect("rank-0 sharded grammar_delivery must be rejected in multi-rank execution")
+            .to_string();
+        assert!(err.contains("single-rank"), "{err}");
+
+        // Peer ranks declaring grammar_delivery are rejected.
+        let mut peer_with_gd = base.clone();
         peer_with_gd.grammar_delivery = Some(make_binding(0));
-        let err = unsafe { ThreadedExecutor::new(rank0.clone(), vec![peer_with_gd]) }
+        let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
             .err()
-            .expect("peer grammar_delivery must be rejected")
+            .expect("peer grammar_delivery must be rejected in multi-rank execution")
             .to_string();
-        assert!(err.contains("rank 0"), "{err}");
-
-        // ThreadedExecutor::new must reject multi-rank vocab_word_offset > 0 on rank 0.
-        let mut sharded_rank0 = rank0;
-        sharded_rank0.grammar_delivery = Some(make_binding(4));
-        let err = unsafe { ThreadedExecutor::new(sharded_rank0, vec![rank1]) }
-            .err()
-            .expect("multi-rank sharded vocab_word_offset must be rejected")
-            .to_string();
-        assert!(err.contains("vocab_word_offset = 0"), "{err}");
+        assert!(err.contains("single-rank"), "{err}");
     }
 
     #[test]

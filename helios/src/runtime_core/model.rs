@@ -225,36 +225,14 @@ fn validate_grammar_delivery_topology(
     cores: &[Core],
     cluster: Option<&ClusterRank>,
 ) -> Result<()> {
-    fn grammar_delivery(core: &Core) -> Option<&protobuf::wire::GrammarDelivery> {
+    let has_grammar_delivery = cores.iter().any(|core| {
         core.execution
             .as_ref()
-            .and_then(|execution| execution.grammar_delivery.as_ref())
-    }
-    if let Some(cluster) = cluster
-        && cluster.rank != 0
-        && cores.iter().any(|core| grammar_delivery(core).is_some())
-    {
+            .is_some_and(|execution| execution.grammar_delivery.is_some())
+    });
+    if has_grammar_delivery && (cores.len() > 1 || cluster.is_some()) {
         return Err(invalid(
-            "multi-rank grammar_delivery is supported only on rank 0 (replicated sampling)",
-        ));
-    }
-    if cores.len() > 1
-        && cores[1..]
-            .iter()
-            .any(|core| grammar_delivery(core).is_some())
-    {
-        return Err(invalid(
-            "multi-rank grammar_delivery is supported only on rank 0 (replicated sampling)",
-        ));
-    }
-    if (cores.len() > 1 || cluster.is_some())
-        && cores
-            .iter()
-            .filter_map(grammar_delivery)
-            .any(|gd| gd.vocab_word_offset > 0)
-    {
-        return Err(invalid(
-            "multi-rank grammar_delivery requires vocab_word_offset = 0 (replicated sampling)",
+            "grammar_delivery is only supported on single-rank cores",
         ));
     }
     Ok(())
@@ -4810,7 +4788,7 @@ mod identity_tests {
     }
 
     #[test]
-    fn grammar_delivery_topology_rejects_peer_ranks_and_multi_rank_sharding() {
+    fn grammar_delivery_topology_rejects_multi_rank_topologies() {
         let make_core = |gd: Option<protobuf::wire::GrammarDelivery>| Core {
             resources: std::collections::HashMap::new(),
             events: vec![],
@@ -4842,23 +4820,22 @@ mod identity_tests {
         let mut sharded_gd = replicated_gd.clone();
         sharded_gd.vocab_word_offset = 4;
 
-        // Single-rank sharded or replicated succeeds.
+        // Single-rank cores accept grammar_delivery (replicated or sharded).
         validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
             .unwrap();
         validate_grammar_delivery_topology(&[make_core(Some(sharded_gd.clone()))], None).unwrap();
 
-        // Single-host multi-GPU TP: rank-0-only replicated succeeds; peer grammar_delivery fails;
-        // rank-0 vocab_word_offset > 0 fails.
-        validate_grammar_delivery_topology(
+        // Multi-rank cores without grammar_delivery continue to succeed.
+        validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();
+
+        // Single-host multi-GPU TP rejects grammar_delivery on rank 0 or peer ranks.
+        assert!(validate_grammar_delivery_topology(
             &[make_core(Some(replicated_gd.clone())), make_core(None)],
             None,
         )
-        .unwrap();
+        .is_err());
         assert!(validate_grammar_delivery_topology(
-            &[
-                make_core(Some(replicated_gd.clone())),
-                make_core(Some(replicated_gd.clone())),
-            ],
+            &[make_core(None), make_core(Some(replicated_gd.clone()))],
             None,
         )
         .is_err());
@@ -4868,7 +4845,7 @@ mod identity_tests {
         )
         .is_err());
 
-        // Multi-host cluster: rank 0 replicated succeeds; rank 1 or sharded rank 0 fails.
+        // Multi-host cluster rejects grammar_delivery on every rank.
         let rank0 = ClusterRank {
             world: 2,
             rank: 0,
@@ -4879,11 +4856,12 @@ mod identity_tests {
             rank: 1,
             export_id: "cluster-export".into(),
         };
-        validate_grammar_delivery_topology(
+        validate_grammar_delivery_topology(&[make_core(None)], Some(&rank0)).unwrap();
+        assert!(validate_grammar_delivery_topology(
             &[make_core(Some(replicated_gd.clone()))],
             Some(&rank0),
         )
-        .unwrap();
+        .is_err());
         assert!(
             validate_grammar_delivery_topology(&[make_core(Some(replicated_gd))], Some(&rank1))
                 .is_err()
