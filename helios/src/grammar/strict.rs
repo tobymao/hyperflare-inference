@@ -1736,7 +1736,8 @@ fn anchored_full_string_regex(pat: &str) -> String {
     };
     let header_len = out.len();
     let mut start = 0;
-    let (mut depth, mut class, mut escape) = (0usize, false, false);
+    let (mut depth, mut class, mut class_start, mut class_negated, mut escape) =
+        (0usize, false, false, false, false);
     let mut append = |branch: &str| {
         let mut body = branch;
         loop {
@@ -1773,13 +1774,39 @@ fn anchored_full_string_regex(pat: &str) -> String {
             escape = false;
             continue;
         }
+        if class {
+            match c {
+                '\\' => {
+                    escape = true;
+                    class_start = false;
+                }
+                '^' if class_start && !class_negated => {
+                    class_negated = true;
+                }
+                ']' if class_start => {
+                    class_start = false;
+                }
+                ']' => {
+                    class = false;
+                    class_start = false;
+                    class_negated = false;
+                }
+                _ => {
+                    class_start = false;
+                }
+            }
+            continue;
+        }
         match c {
             '\\' => escape = true,
-            '[' => class = true,
-            ']' => class = false,
-            '(' if !class => depth += 1,
-            ')' if !class => depth = depth.saturating_sub(1),
-            '|' if !class && depth == 0 => {
+            '[' => {
+                class = true;
+                class_start = true;
+                class_negated = false;
+            }
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            '|' if depth == 0 => {
                 append(&pat[start..i]);
                 start = i + 1;
             }
@@ -7379,5 +7406,41 @@ eof_line: \"*** End of File\" LF
         assert!(rg.allows(u32::from(b'A')));
         assert!(rg.allows(u32::from(b'b')));
         assert!(!rg.allows(u32::from(b'B')));
+    }
+
+    #[test]
+    fn anchored_full_string_regex_handles_leading_closing_bracket_in_char_class() {
+        assert_eq!(anchored_full_string_regex("[]|]"), r"\A(?:(?:[]|]))\z");
+        assert_eq!(anchored_full_string_regex("[^]|]"), r"\A(?:(?:[^]|]))\z");
+        assert_eq!(
+            anchored_full_string_regex("[^^]|b"),
+            r"\A(?:(?:[^^])|(?:b))\z"
+        );
+        assert_eq!(
+            anchored_full_string_regex(r"[\]]|b"),
+            r"\A(?:(?:[\]])|(?:b))\z"
+        );
+
+        let tokenizer = crate::grammar::tests::byte_tokenizer();
+        let compiler = GrammarCompiler::new(&tokenizer, 288, &[256], &[]).unwrap();
+
+        let positive = json!({ "type": "string", "pattern": anchored_full_string_regex("[]|]") });
+        for valid in ["\"]\"", "\"|\""] {
+            let mut rg = compiler.compile_json_schema(&positive).unwrap();
+            for b in valid.bytes() {
+                rg.advance(u32::from(b)).unwrap();
+            }
+            rg.advance(256).unwrap();
+        }
+        let mut rg = compiler.compile_json_schema(&positive).unwrap();
+        rg.advance(u32::from(b'"')).unwrap();
+        assert!(!rg.allows(u32::from(b'a')));
+
+        let negated = json!({ "type": "string", "pattern": anchored_full_string_regex("[^]|]") });
+        let mut rg = compiler.compile_json_schema(&negated).unwrap();
+        rg.advance(u32::from(b'"')).unwrap();
+        assert!(rg.allows(u32::from(b'a')));
+        assert!(!rg.allows(u32::from(b']')));
+        assert!(!rg.allows(u32::from(b'|')));
     }
 }

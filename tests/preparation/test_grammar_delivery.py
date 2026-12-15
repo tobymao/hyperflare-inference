@@ -55,6 +55,17 @@ def test_mailbox_geometry_and_spec_validation():
             mask_words=4,
         )
 
+    with pytest.raises(ValueError, match="vocab_word_offset"):
+        GrammarDeliverySpec(
+            mailbox_buffer="mb",
+            row_mask_index_buffer="rmi",
+            masks_buffer="masks",
+            ready_event="ready",
+            max_packed_rows=8,
+            mask_words=4,
+            vocab_word_offset=4,
+        )
+
 
 def test_prepared_execution_auto_derives_and_validates_captured_grammar_parity():
     import torch

@@ -3998,22 +3998,25 @@ impl<'a> Worker<'a> {
                 }
             };
             self.admissions[slot] = Some(request_admission);
-            if incoming.one_shot_mask.is_some() {
-                self.scheduler.set_grammar_async(handle, false)?;
-            } else if use_async_grammar {
-                self.scheduler.set_grammar_async(handle, true)?;
-                if let Some(controller) = &self.grammar_delivery
-                    && let Some(grammar) = incoming.prompt.grammar.take()
+            if let Err(error) = self.scheduler.set_grammar_async(handle, use_async_grammar) {
+                self.admissions[slot] = None;
+                self.scheduler.cancel(handle)?;
+                incoming.fail(error);
+                progress = true;
+                continue;
+            }
+            if use_async_grammar
+                && let Some(controller) = &self.grammar_delivery
+                && let Some(grammar) = incoming.prompt.grammar.take()
+            {
+                if let Err(error) =
+                    controller.register_slot(slot, handle.generation, Box::new(grammar))
                 {
-                    if let Err(error) =
-                        controller.register_slot(slot, handle.generation, Box::new(grammar))
-                    {
-                        self.admissions[slot] = None;
-                        self.scheduler.cancel(handle)?;
-                        incoming.fail(error);
-                        progress = true;
-                        continue;
-                    }
+                    self.admissions[slot] = None;
+                    self.scheduler.cancel(handle)?;
+                    incoming.fail(error);
+                    progress = true;
+                    continue;
                 }
             }
             if !incoming.readmitted {
@@ -6039,8 +6042,29 @@ impl<'a> Worker<'a> {
             return;
         }
         let slot = handle.slot as usize;
+        let mut reclaimed_grammar: Option<crate::grammar::RequestGrammar> = None;
+        if let Some(active) = self.active[slot].as_mut()
+            && active.async_grammar
+        {
+            active.async_grammar = false;
+            match reclaim_async_grammar(
+                self.grammar_delivery.as_ref(),
+                slot,
+                handle.generation,
+            ) {
+                Ok(grammar) => reclaimed_grammar = Some(grammar),
+                Err(error) => {
+                    let active = self.clear_active_slot(slot).unwrap();
+                    active.incoming.fail(error);
+                    return;
+                }
+            }
+        }
         let active = self.clear_active_slot(slot).unwrap();
         let mut incoming = active.incoming;
+        if let Some(grammar) = reclaimed_grammar {
+            incoming.prompt.grammar = Some(grammar);
+        }
         incoming.host_lookup = host_lookup;
         if !host_lookup {
             incoming.clear_pool_lookup();

@@ -502,7 +502,9 @@ and `server/output.rs` accumulates neutral output events for JSON and SSE.
   evaluate conditional bitmasks asynchronously mid-graph at full speculative
   widths with up to 2 steps in flight on participating graphs, while cores
   without `Execution.grammar_delivery` enforce device grammars synchronously at
-  MTP width 1 with 1 step in flight for any batch containing the request
+  MTP width 1 with 1 step in flight across both reasoning and answer spans for
+  any batch containing the request (re-export with `Execution.grammar_delivery`
+  to recover speculative decode width inside reasoning and answer spans)
   ([execution manifest](../helios/manifest.md)).
   Unconstrained TMLv0 chat requests (without a request grammar or raw prompt)
   attach an always-on O(1) lazy frame guard (`TmlFrameGuard`) with zero

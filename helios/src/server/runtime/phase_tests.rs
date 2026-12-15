@@ -9579,16 +9579,133 @@ fn partial_grammar_delivery_core_disables_async_grammar_for_uncovered_requests()
 
     let mut worker = fixture.worker(receiver);
     worker.scheduler.scored_prefill_graphs(&[64]).unwrap();
-    worker.grammar_delivery = Some(controller);
+    worker.scheduler.enable_speculation(&[1, 2, 4]).unwrap();
+    let spec_geom = (GraphKind::Speculative, 1, 3, 4, 4, 0);
+    worker.scheduler.set_async_grammar_graphs_for_test(vec![
+        (GraphKind::Prefill, 1, 0, 64, 0, 0),
+        (GraphKind::Decode, 1, 0, 1, 0, 0),
+        spec_geom,
+    ]);
+    worker.grammar_delivery = Some(controller.clone());
     worker.async_grammar_covers_standard = true;
     worker.async_grammar_covers_scored = false;
 
     assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let std_handle = worker.active[0].as_ref().unwrap().request;
+    let scored_handle = worker.active[1].as_ref().unwrap().request;
     assert!(worker.active[0].as_ref().unwrap().async_grammar);
     assert!(!worker.admissions[0].as_ref().unwrap().grammar.is_enabled());
+    assert!(worker.scheduler.request(std_handle).unwrap().async_grammar);
+    assert!(
+        !worker
+            .scheduler
+            .requires_sync_grammar_for_test(std_handle, spec_geom)
+            .unwrap()
+    );
+
+    // Uncovered prompt_logprobs request must demote LiveRequest.async_grammar to false so the
+    // scheduler retains synchronous width-1 clamping and feedback barriers.
     assert!(!worker.active[1].as_ref().unwrap().async_grammar);
     assert!(worker.admissions[1].as_ref().unwrap().grammar.is_enabled());
     assert!(worker.active[1].as_ref().unwrap().incoming.prompt.grammar.is_some());
+    assert!(!worker.scheduler.request(scored_handle).unwrap().async_grammar);
+    assert!(
+        worker
+            .scheduler
+            .requires_sync_grammar_for_test(scored_handle, spec_geom)
+            .unwrap()
+    );
+}
+
+#[test]
+fn async_grammar_admits_selene_inbound_prefix_hit_and_preserves_grammar_across_requeue() {
+    let fixture = Fixture::new();
+    let vocab_words = fixture.config.contract.vocabulary.div_ceil(32);
+    let controller = crate::grammar_delivery::Controller::new_for_test(
+        crate::grammar_delivery::Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 16,
+            mask_words: vocab_words,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 0,
+        },
+        fixture.config.limits.request_capacity(),
+        8,
+    )
+    .unwrap();
+    let compiler = crate::grammar::GrammarCompiler::new(
+        fixture.frontend.tokenizer(),
+        fixture.config.contract.vocabulary,
+        &fixture.config.eos_token_ids,
+        &[],
+    )
+    .unwrap();
+
+    // 1. Admitting a constrained async-grammar request on a Selene host prefix hit enters
+    // RequestPhase::Inbound without aborting Worker::admit.
+    let (sender, receiver) = mpsc::channel();
+    let (mut incoming, mut generation, hit) = incoming_with_hit(&fixture, vec![0; 70], 4, 70);
+    incoming.prompt.grammar = Some(compiler.compile_lark("start: \"a\"").unwrap());
+    sender.send(WorkerMessage::Text(vec![incoming])).unwrap();
+
+    let mut worker = fixture.worker(receiver);
+    worker.attach_store(Some(Box::new(FakeStore::new(Some(hit)))));
+    worker.grammar_delivery = Some(controller.clone());
+    worker.async_grammar_covers_standard = true;
+    worker.async_grammar_covers_scored = true;
+
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let handle = worker.active[0].as_ref().unwrap().request;
+    let live = worker.scheduler.request(handle).unwrap();
+    assert_eq!(live.phase, RequestPhase::Inbound);
+    assert!(live.grammar_constrained);
+    assert!(live.async_grammar);
+    assert!(worker.active[0].as_ref().unwrap().async_grammar);
+    assert!(worker.active[0].as_ref().unwrap().incoming.prompt.grammar.is_none());
+    assert_ne!(controller.active_slot_mask(), 0);
+    // Lifecycle.tla parity: set_grammar_constrained still rejects RequestPhase::Inbound.
+    assert!(worker.scheduler.set_grammar_constrained(handle, false).is_err());
+
+    // 2. Worker::requeue (e.g., failed inbound fetch or late pool answer) reclaims the registered
+    // RequestGrammar back onto incoming.prompt.grammar instead of dropping it unconstrained.
+    worker.scheduler.cancel(handle).unwrap();
+    worker.requeue(handle, false);
+    assert!(worker.active[0].is_none());
+    assert_eq!(worker.parked.len(), 1);
+    assert!(worker.parked[0].0.prompt.grammar.is_some());
+    assert_eq!(controller.active_slot_mask(), 0);
+
+    // Re-admitting the requeued request re-registers async grammar cleanly.
+    assert_eq!(worker.admit().unwrap(), ControlFlow::Continue(true));
+    let readmitted_handle = worker.active[0].as_ref().unwrap().request;
+    assert_ne!(readmitted_handle.generation, handle.generation);
+    assert!(worker.active[0].as_ref().unwrap().async_grammar);
+    assert!(worker.scheduler.request(readmitted_handle).unwrap().async_grammar);
+    assert!(worker.active[0].as_ref().unwrap().incoming.prompt.grammar.is_none());
+    assert_ne!(controller.active_slot_mask(), 0);
+
+    // 3. If reclamation fails inside Worker::requeue (missing evaluator), the request fails closed
+    // instead of re-entering parked unconstrained.
+    controller.unregister_slot(readmitted_handle.slot as usize, readmitted_handle.generation);
+    worker.scheduler.cancel(readmitted_handle).unwrap();
+    worker.requeue(readmitted_handle, false);
+    assert!(worker.active[0].is_none());
+    assert!(worker.parked.is_empty());
+    let mut saw_failed = false;
+    while let Ok(event) = generation.events.try_recv() {
+        if matches!(event, GenerationEvent::Error(_)) {
+            saw_failed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_failed,
+        "missing evaluator during requeue must fail request closed instead of requeuing unconstrained"
+    );
 }
 
 #[test]

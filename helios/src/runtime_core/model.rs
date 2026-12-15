@@ -235,6 +235,19 @@ fn validate_grammar_delivery_topology(
             "grammar_delivery is only supported on single-rank cores",
         ));
     }
+    let has_sharded_offset = cores.iter().any(|core| {
+        core.execution.as_ref().is_some_and(|execution| {
+            execution
+                .grammar_delivery
+                .as_ref()
+                .is_some_and(|gd| gd.vocab_word_offset != 0)
+        })
+    });
+    if has_sharded_offset {
+        return Err(invalid(
+            "grammar_delivery requires vocab_word_offset = 0 on single-rank cores",
+        ));
+    }
     Ok(())
 }
 /// Returns true only when every distinct pair of local GPUs has pairwise NVLink P2P access.
@@ -4820,10 +4833,14 @@ mod identity_tests {
         let mut sharded_gd = replicated_gd.clone();
         sharded_gd.vocab_word_offset = 4;
 
-        // Single-rank cores accept grammar_delivery (replicated or sharded).
+        // Single-rank cores accept replicated grammar_delivery (vocab_word_offset = 0)
+        // and reject non-zero sharded offsets.
         validate_grammar_delivery_topology(&[make_core(Some(replicated_gd.clone()))], None)
             .unwrap();
-        validate_grammar_delivery_topology(&[make_core(Some(sharded_gd.clone()))], None).unwrap();
+        assert!(
+            validate_grammar_delivery_topology(&[make_core(Some(sharded_gd.clone()))], None)
+                .is_err()
+        );
 
         // Multi-rank cores without grammar_delivery continue to succeed.
         validate_grammar_delivery_topology(&[make_core(None), make_core(None)], None).unwrap();

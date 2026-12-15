@@ -1572,6 +1572,9 @@ mod tests {
         assert!(validate_grammar_delivery(&c_dev, &e_dev).is_err());
         let (c_missing, e_missing) = make(Memory::MappedHost, false, true);
         assert!(validate_grammar_delivery(&c_missing, &e_missing).is_err());
+        let (c_sharded, mut e_sharded) = make(Memory::MappedHost, true, true);
+        e_sharded.grammar_delivery.as_mut().unwrap().vocab_word_offset = 4;
+        assert!(validate_grammar_delivery(&c_sharded, &e_sharded).is_err());
     }
 
     #[cfg(feature = "server")]

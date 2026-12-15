@@ -2552,6 +2552,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let prefill_graph = |name: &str, tokens| GraphDescriptor {
             name: name.into(),
@@ -2568,6 +2569,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let graphs = vec![
             spec_graph("s_w2", 1, 2),
@@ -2670,6 +2672,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -2744,6 +2747,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w6", 5, 6)];
         let mut costs = ActionCosts::prepared(&graphs, 8).unwrap();
@@ -3958,6 +3962,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -4046,6 +4051,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -4391,6 +4397,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4)];
         let step = |drafts, width, pos| ScheduledStep {
@@ -4517,6 +4524,7 @@ mod tests {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let graphs = vec![make("w2", 1, 2), make("w4", 3, 4), make("w6", 5, 6)];
         let step = |drafts, width, pos| ScheduledStep {

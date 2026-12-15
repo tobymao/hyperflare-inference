@@ -2837,8 +2837,7 @@ impl RequestScheduler {
             generated_tokens: 0,
             prompt_tokens: spec.prompt.len(),
             grammar_constrained: spec.grammar_constrained,
-            async_grammar: spec.grammar_constrained
-                && !self.capabilities.async_grammar_graphs.is_empty(),
+            async_grammar: false,
             preserve_message_anchor: spec.preserve_message_anchor,
             prompt_logprobs: spec.prompt_logprobs,
             execution_limit: execution_limit as u64,
@@ -4690,13 +4689,14 @@ impl RequestScheduler {
     fn ensure_grammar_mode_mutable(
         &self,
         handle: RequestHandle,
+        allow_inbound: bool,
         message: &'static str,
     ) -> Result<()> {
         let request = self.request(handle)?;
-        if request.pending != 0
-            || matches!(request.phase, RequestPhase::Inbound | RequestPhase::Finishing)
-            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none())
-        {
+        let phase_blocked = request.phase == RequestPhase::Finishing
+            || (!allow_inbound && request.phase == RequestPhase::Inbound)
+            || (request.phase == RequestPhase::Snapshot && request.boundary_capture.is_none());
+        if request.pending != 0 || phase_blocked {
             return Err(message.into());
         }
         Ok(())
@@ -4710,6 +4710,7 @@ impl RequestScheduler {
     ) -> Result<()> {
         self.ensure_grammar_mode_mutable(
             handle,
+            false,
             "grammar constraint mode requires a live request with no pending GPU work",
         )?;
         self.request_mut(handle)?.grammar_constrained = constrained;
@@ -4724,10 +4725,28 @@ impl RequestScheduler {
     ) -> Result<()> {
         self.ensure_grammar_mode_mutable(
             handle,
+            true,
             "grammar delivery mode requires a live request with no pending GPU work",
         )?;
         self.request_mut(handle)?.async_grammar = async_enabled;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_async_grammar_graphs_for_test(
+        &mut self,
+        graphs: Vec<(GraphKind, usize, usize, usize, usize, usize)>,
+    ) {
+        self.capabilities.async_grammar_graphs = graphs;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn requires_sync_grammar_for_test(
+        &self,
+        handle: RequestHandle,
+        geometry: (GraphKind, usize, usize, usize, usize, usize),
+    ) -> Result<bool> {
+        Ok(self.requires_sync_grammar(self.request(handle)?, geometry))
     }
 
     /// Transitions a live request with no pending GPU work to terminal checkpoint publication
@@ -4988,6 +5007,7 @@ mod tail_balance_tests {
             vision: VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: Vec::new(),
+            async_grammar_graphs: Vec::new(),
             speculative_allocations: Vec::new(),
             state_rows_per_request: None,
             core_parameters: Vec::new(),
@@ -5012,6 +5032,7 @@ mod tail_balance_tests {
             input_bindings: Vec::new(),
             tuned_bindings: Vec::new(),
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         };
         let mut graphs = vec![
             mk_graph("init_b1".into(), GraphKind::Init, 1, 100_000),
@@ -5526,6 +5547,7 @@ mod tail_balance_tests {
                     input_bindings: vec![],
                     tuned_bindings: vec![],
                     output_bindings: Vec::new(),
+                    grammar_delivery: false,
                 })
                 .chain([
                     GraphDescriptor {
@@ -5543,6 +5565,7 @@ mod tail_balance_tests {
                         input_bindings: vec![],
                         tuned_bindings: vec![],
                         output_bindings: Vec::new(),
+                        grammar_delivery: false,
                     },
                     GraphDescriptor {
                         name: "decode".into(),
@@ -5559,6 +5582,7 @@ mod tail_balance_tests {
                         input_bindings: vec![],
                         tuned_bindings: vec![],
                         output_bindings: Vec::new(),
+                        grammar_delivery: false,
                     },
                 ])
                 .collect::<Vec<_>>(),

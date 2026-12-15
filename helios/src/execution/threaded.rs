@@ -2058,7 +2058,7 @@ mod tests {
 
     #[test]
     fn threaded_executor_rejects_grammar_delivery_on_any_rank() {
-        let make_binding = |vocab_word_offset: usize| {
+        let make_binding = || {
             let controller = crate::grammar_delivery::Controller::new_for_test(
                 crate::grammar_delivery::Descriptor {
                     mailbox_buffer: "grammar_proposal_mailbox".into(),
@@ -2069,7 +2069,7 @@ mod tests {
                     mask_words: 4,
                     commit_token_capacity: 8,
                     readiness_interval: Some(0),
-                    vocab_word_offset,
+                    vocab_word_offset: 0,
                 },
                 4,
                 8,
@@ -2083,26 +2083,18 @@ mod tests {
 
         let base = super::super::tests::manifest();
 
-        // Rank 0 declaring grammar_delivery (replicated or sharded) is rejected.
+        // Rank 0 declaring grammar_delivery is rejected in multi-rank execution.
         let mut rank0_replicated = base.clone();
-        rank0_replicated.grammar_delivery = Some(make_binding(0));
+        rank0_replicated.grammar_delivery = Some(make_binding());
         let err = unsafe { ThreadedExecutor::new(rank0_replicated, vec![base.clone()]) }
             .err()
             .expect("rank-0 grammar_delivery must be rejected in multi-rank execution")
             .to_string();
         assert!(err.contains("single-rank"), "{err}");
 
-        let mut rank0_sharded = base.clone();
-        rank0_sharded.grammar_delivery = Some(make_binding(4));
-        let err = unsafe { ThreadedExecutor::new(rank0_sharded, vec![base.clone()]) }
-            .err()
-            .expect("rank-0 sharded grammar_delivery must be rejected in multi-rank execution")
-            .to_string();
-        assert!(err.contains("single-rank"), "{err}");
-
         // Peer ranks declaring grammar_delivery are rejected.
         let mut peer_with_gd = base.clone();
-        peer_with_gd.grammar_delivery = Some(make_binding(0));
+        peer_with_gd.grammar_delivery = Some(make_binding());
         let err = unsafe { ThreadedExecutor::new(base, vec![peer_with_gd]) }
             .err()
             .expect("peer grammar_delivery must be rejected in multi-rank execution")

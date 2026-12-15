@@ -549,8 +549,8 @@ class GrammarDeliveryState:
         words = triton.cdiv(vocab_size, 32) if mask_words is None else mask_words
         if type(words) is not int or words < 1:
             raise ValueError("mask_words must be a positive integer")
-        if type(vocab_word_offset) is not int or vocab_word_offset < 0:
-            raise ValueError("vocab_word_offset must be a nonnegative integer")
+        if type(vocab_word_offset) is not int or vocab_word_offset != 0:
+            raise ValueError("vocab_word_offset must be 0 on single-rank cores")
         if timings is None and frame is not None:
             if readiness_interval not in (None, 0):
                 raise ValueError("auto-allocated grammar readiness timings use readiness_interval=0")

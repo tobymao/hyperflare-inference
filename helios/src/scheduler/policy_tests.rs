@@ -13656,6 +13656,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         });
         graphs.push(GraphDescriptor {
             name: "spec-b4-w4".into(),
@@ -13672,6 +13673,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         });
         graphs
     };
@@ -13693,6 +13695,7 @@ fn restored_deep_only_speculative_refresh_commits_and_skips_shallow_refresh() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -13842,6 +13845,7 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: Vec::new(),
+            grammar_delivery: false,
         });
     }
     let mut policy = PolicyConfig::default();
@@ -13864,6 +13868,7 @@ fn coalescing_prefill_log_bonus_matches_reference_and_bounds_powered_evaluations
             vision: crate::model::VisionCapabilities::disabled(),
             draft_pages_per_request: 0,
             completion_inputs: vec![],
+            async_grammar_graphs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
             core_parameters: vec![],
@@ -14007,6 +14012,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
         input_bindings: vec![],
         tuned_bindings: vec![],
         output_bindings: Vec::new(),
+        grammar_delivery: false,
     };
     let build = |graphs: &[GraphDescriptor]| {
         let mut s = RequestScheduler::new(
@@ -14026,6 +14032,7 @@ fn mixed_shallow_and_deep_speculative_cohorts_price_each_bin_consistently_and_al
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -14312,6 +14319,7 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
         input_bindings: vec![],
         tuned_bindings: vec![],
         output_bindings: Vec::new(),
+        grammar_delivery: false,
     };
     let build = |graphs: &[GraphDescriptor]| {
         let mut s = RequestScheduler::new(
@@ -14331,6 +14339,7 @@ fn speculative_refresh_probes_opposite_bin_of_winning_ordinary_shape() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -14501,6 +14510,7 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
                 vision: crate::model::VisionCapabilities::disabled(),
                 draft_pages_per_request: 0,
                 completion_inputs: vec![],
+                async_grammar_graphs: vec![],
                 speculative_allocations: vec![],
                 state_rows_per_request: None,
                 core_parameters: vec![],
@@ -14531,6 +14541,7 @@ fn ttft_max_chunk_survives_resize_prefill_on_refused_interior_cut() {
             input_bindings: vec![],
             tuned_bindings: vec![],
             output_bindings: vec![],
+            grammar_delivery: false,
         };
         let mut graphs = vec![
             mk("init-1".into(), GraphKind::Init, 1, 1, 0, 1, MS),

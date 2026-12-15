@@ -976,61 +976,32 @@ impl crate::grammar_delivery::GrammarEvaluator for RequestGrammar {
             }
         }
         let mut reachable = 1usize;
-        let mut speculated = 0usize;
-        let mut walk_error: Option<Error> = None;
-
         let drafts = row_count.saturating_sub(1).min(proposed.len());
-        for (k, &token) in proposed.iter().take(drafts).enumerate() {
-            if (token as usize) >= self.tokenizer_vocab || self.eos_ids.contains(&token) {
-                break;
-            }
-            let consumed = match self.matcher.try_consume_tokens(&[token]) {
-                Ok(count) => count,
-                Err(error) => {
-                    walk_error = Some(Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                        format!("speculative grammar advancement failed: {error:#}"),
-                        error.into_boxed_dyn_error(),
-                    ))));
+        if drafts > 0 {
+            // Walk speculative draft tokens on an ephemeral clone rather than mutating
+            // `self.matcher` and calling `rollback()`, avoiding stale Earley rows from
+            // `llguidance 1.9.1`'s rollback truncation order and keeping uncommitted
+            // draft failures from poisoning the committed parser state.
+            let mut spec = self.matcher.clone();
+            for (k, &token) in proposed.iter().take(drafts).enumerate() {
+                if (token as usize) >= self.tokenizer_vocab || self.eos_ids.contains(&token) {
                     break;
                 }
-            };
-            if consumed == 0 {
-                // Draft `k` is forbidden by row `k`'s mask; verification rejects it deterministically.
-                break;
-            }
-            speculated += 1;
-            if !self.matcher.stop_reason().is_ok() {
-                walk_error = Some(Error::admission(
-                    AdmissionError::Grammar,
-                    format!("grammar stopped with {:?}", self.matcher.stop_reason()),
-                ));
-                break;
-            }
-            let vob = match self.matcher.compute_mask_or_eos() {
-                Ok(mask) => mask,
-                Err(error) => {
-                    walk_error = Some(Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                        format!("speculative grammar mask computation failed: {error:#}"),
-                        error.into_boxed_dyn_error(),
-                    ))));
+                let Ok(consumed) = spec.try_consume_tokens(&[token]) else {
+                    break;
+                };
+                if consumed == 0 || !spec.stop_reason().is_ok() {
+                    // Draft `k` is forbidden by row `k`'s mask or stops the grammar;
+                    // verification rejects it deterministically and later rows are unreachable.
                     break;
                 }
-            };
-            let dst = &mut output[(k + 1) * word_count..(k + 2) * word_count];
-            let _ = self.copy_clamped_vob_slice(vob.as_slice(), word_offset, word_count, dst);
-            reachable = k + 2;
-        }
-
-        if speculated > 0 {
-            if let Err(error) = self.matcher.rollback(speculated) {
-                return self.fail(Error::Admission(AdmissionError::Grammar(Failure::boxed(
-                    format!("speculative grammar rollback failed: {error:#}"),
-                    error.into_boxed_dyn_error(),
-                ))));
+                let Ok(vob) = spec.compute_mask_or_eos() else {
+                    break;
+                };
+                let dst = &mut output[(k + 1) * word_count..(k + 2) * word_count];
+                let _ = self.copy_clamped_vob_slice(vob.as_slice(), word_offset, word_count, dst);
+                reachable = k + 2;
             }
-        }
-        if let Some(error) = walk_error {
-            return self.fail(error);
         }
         Ok(reachable)
     }
@@ -2325,6 +2296,78 @@ pub(crate) mod tests {
         // Confirm row 0 had zero local bits in shard, yet row 1 still populated 'a' (97 = word 3, bit 1).
         assert!(shard_out[..shard_words].iter().all(|&w| w == 0));
         assert_eq!((shard_out[shard_words] as u32 >> (97 % 32)) & 1, 1);
+    }
+
+    #[test]
+    fn speculative_masks_preserve_committed_parser_across_branching_lookahead_and_terminal_drafts() {
+        use crate::grammar_delivery::GrammarEvaluator;
+
+        let tokenizer = byte_tokenizer();
+        let vocab = tokenizer.get_vocab_size(true);
+        let word_count = vocab.div_ceil(32);
+        let compiler = GrammarCompiler::new(&tokenizer, vocab, &[256], &[]).unwrap();
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": { "type": "string" },
+                "b": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["a"]
+        });
+
+        let mut grammar = compiler.compile_json_schema(&schema).unwrap();
+        let mut reference = compiler.compile_json_schema(&schema).unwrap();
+
+        // Advance committed state into a key prefix `{"a` then speculate into a string value
+        // branch (`":"hello"}`) and a rejected/terminal branch across multiple rounds.
+        let prefix: Vec<u32> = b"{\"a".iter().map(|&b| u32::from(b)).collect();
+        grammar.advance_committed(&prefix).unwrap();
+        reference.advance_committed(&prefix).unwrap();
+
+        let spec_branch_1: Vec<u32> = b"\":\"x\",\"b\":[\"z\"]}"
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        let mut out1 = vec![0i32; 8 * word_count];
+        let reach1 = grammar
+            .compute_speculative_masks(&spec_branch_1, 8, 0, word_count, &mut out1)
+            .unwrap();
+        assert_eq!(reach1, 8);
+
+        // Speculating past object completion into invalid trailing tokens must stop cleanly
+        // without poisoning `grammar.error` or mutating the committed matcher state.
+        let spec_branch_2: Vec<u32> = b"\":\"\"}EXTRA"
+            .iter()
+            .map(|&b| u32::from(b))
+            .collect();
+        let mut out2 = vec![0i32; 8 * word_count];
+        let reach2 = grammar
+            .compute_speculative_masks(&spec_branch_2, 8, 0, word_count, &mut out2)
+            .unwrap();
+        assert!(reach2 >= 1 && reach2 < 8);
+
+        // Next round row-0 mask must match an untouched reference matcher bit-for-bit.
+        let mut row0_actual = vec![0i32; word_count];
+        let mut row0_expected = vec![0i32; word_count];
+        assert_eq!(
+            grammar
+                .compute_speculative_masks(&[], 1, 0, word_count, &mut row0_actual)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            reference
+                .compute_speculative_masks(&[], 1, 0, word_count, &mut row0_expected)
+                .unwrap(),
+            1
+        );
+        assert_eq!(row0_actual, row0_expected);
+
+        // Committing `":"v"}` and EOS succeeds cleanly.
+        let rest: Vec<u32> = b"\":\"v\"}".iter().map(|&b| u32::from(b)).collect();
+        grammar.advance_committed(&rest).unwrap();
+        grammar.sync_mask().unwrap();
+        assert!(grammar.allows(256));
     }
 }
 

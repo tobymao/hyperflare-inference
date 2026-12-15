@@ -182,6 +182,12 @@ impl Descriptor {
                 "grammar delivery readiness_interval exceeds maximum readiness intervals",
             ));
         }
+        if self.vocab_word_offset != 0 {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "grammar delivery requires vocab_word_offset = 0 on single-rank cores",
+            ));
+        }
         Ok(())
     }
 }
@@ -297,7 +303,9 @@ pub(crate) fn decode_mailbox_lane_at(
     let row_offset = usize::try_from(words[base + 2]).ok()?;
     let row_count = usize::try_from(words[base + 3]).ok()?;
     let row_end = row_offset.checked_add(row_count)?;
-    if row_count == 0 || row_count > commit_token_capacity || row_end > header.packed_rows {
+    // A lane that finished on the preceding pipelined frame carries `row_count == 0`
+    // (with `row_offset <= header.packed_rows`); only out-of-bounds spans are malformed.
+    if row_count > commit_token_capacity || row_end > header.packed_rows {
         return None;
     }
     let last_commit_seq = u64::try_from(words[base + 4]).unwrap_or(0);
@@ -565,15 +573,28 @@ fn process_one_lane(
                     continue;
                 }
                 let row_words = &mask_slice[r * mask_words..(r + 1) * mask_words];
-                if row_words.iter().all(|&w| w == -1) {
+                let prev_words = prev_slot
+                    .map(|(prev_r, _)| &mask_slice[prev_r * mask_words..(prev_r + 1) * mask_words]);
+                let mut all_ones = true;
+                let mut matches_prev = prev_words.is_some();
+                for (i, &w) in row_words.iter().enumerate() {
+                    if all_ones && w != -1 {
+                        all_ones = false;
+                    }
+                    if matches_prev && w != prev_words.unwrap()[i] {
+                        matches_prev = false;
+                    }
+                    if !all_ones && !matches_prev {
+                        break;
+                    }
+                }
+                if all_ones {
                     // All vocabulary bits are permitted: skip device mask load.
                     *slot_idx = -1;
                     prev_slot = None;
-                } else if let Some((prev_r, prev_idx)) = prev_slot
-                    && row_words == &mask_slice[prev_r * mask_words..(prev_r + 1) * mask_words]
-                {
+                } else if matches_prev {
                     // Alias identical adjacent compact masks for GPU L2 locality.
-                    *slot_idx = prev_idx;
+                    *slot_idx = prev_slot.unwrap().1;
                 } else {
                     let idx = (item.compact_base + r) as i32;
                     *slot_idx = idx;
@@ -616,7 +637,10 @@ fn evaluate_scratch_lanes(
     let mut seen_slots = 0u64;
     let mut total_matching_rows = 0usize;
     for lane in &scratch.lanes {
-        if lane.slot >= REQUEST_LANES || (seen_slots & (1u64 << lane.slot)) != 0 {
+        if lane.row_count == 0
+            || lane.slot >= REQUEST_LANES
+            || (seen_slots & (1u64 << lane.slot)) != 0
+        {
             continue;
         }
         let matches = slots[lane.slot]
@@ -635,6 +659,9 @@ fn evaluate_scratch_lanes(
     let mut cursor = usize::from(reserve_zero_row);
     let mut total_indices = 0usize;
     for (lane_idx, lane) in scratch.lanes.iter().enumerate() {
+        if lane.row_count == 0 {
+            continue;
+        }
         let matches = slots
             .get(lane.slot)
             .and_then(Option::as_ref)
@@ -1519,14 +1546,30 @@ fn process_frame_job(
     let mut spins = 0u32;
     while flag.load(Ordering::Acquire) != target {
         if cancelled.load(Ordering::Acquire) {
-            // Always release staging on cancellation so `transfer.stream` drains cleanly.
+            // Always release staging on cancellation so `transfer.stream` drains cleanly,
+            // failing closed to zeroed row 0 whenever DMA rows are staged.
             let index_slice = unsafe {
                 std::slice::from_raw_parts_mut(
                     staging.row_mask_index.address() as *mut i32,
                     descriptor.max_packed_rows,
                 )
             };
-            index_slice.fill(-1);
+            if job.dma_rows > 0 {
+                let compact_masks = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        staging.masks.address() as *mut i32,
+                        descriptor.max_packed_rows * descriptor.mask_words,
+                    )
+                };
+                if compact_masks.len() >= descriptor.mask_words {
+                    compact_masks[..descriptor.mask_words].fill(0);
+                    index_slice.fill(0);
+                } else {
+                    index_slice.fill(-1);
+                }
+            } else {
+                index_slice.fill(-1);
+            }
             publish_staging_ready(staging, job.generation);
             return;
         }
@@ -1900,11 +1943,10 @@ mod kani_proofs {
             {
                 assert!(span.slot < REQ_CAP);
                 assert!(span.generation >= 1);
-                assert!(span.row_count >= 1);
                 assert!(span.row_count <= COMMIT_CAP);
                 assert!(span.row_offset + span.row_count <= header.packed_rows);
                 assert!(span.emitted_count <= COMMIT_CAP);
-                assert!(span.draft_count == span.row_count - 1);
+                assert!(span.draft_count == span.row_count.saturating_sub(1));
                 assert!(span.draft_count < COMMIT_CAP);
                 assert!(span.emitted_start + span.emitted_count <= raw.len() - 1);
                 assert!(span.proposed_start + span.draft_count <= raw.len() - 1);
@@ -2337,6 +2379,119 @@ mod tests {
             decode_mailbox_into_scratch(&bad_slot, req_cap, max_rows, commit_cap, &mut scratch)
                 .is_err()
         );
+
+        // A lane that finished on an earlier pipelined frame reports `row_count = 0` with
+        // `row_offset <= packed_rows` and must decode cleanly alongside active peers.
+        let mut finished_peer = vec![0i64; total];
+        finished_peer[0] = 2; // lane_count
+        finished_peer[1] = 6; // packed_rows
+        finished_peer[b0] = 0; // active lane slot 0
+        finished_peer[b0 + 1] = 1; // generation
+        finished_peer[b0 + 2] = 0; // row_offset
+        finished_peer[b0 + 3] = 6; // row_count
+        finished_peer[b1] = 1; // finished peer slot 1
+        finished_peer[b1 + 1] = 2; // generation
+        finished_peer[b1 + 2] = 6; // row_offset == packed_rows
+        finished_peer[b1 + 3] = 0; // row_count == 0
+        assert_eq!(
+            decode_mailbox_into_scratch(
+                &finished_peer,
+                req_cap,
+                max_rows,
+                commit_cap,
+                &mut scratch,
+            )
+            .unwrap(),
+            6
+        );
+        assert_eq!(scratch.lanes.len(), 2);
+        assert_eq!(scratch.lanes[1].row_count, 0);
+    }
+
+    #[test]
+    fn descriptor_rejects_nonzero_vocab_word_offset_and_single_pass_aliases_masks() {
+        let mut desc = Descriptor {
+            mailbox_buffer: "mb".into(),
+            row_mask_index_buffer: "rmi".into(),
+            masks_buffer: "masks".into(),
+            ready_event: "ev".into(),
+            max_packed_rows: 8,
+            mask_words: 4,
+            commit_token_capacity: 8,
+            readiness_interval: None,
+            vocab_word_offset: 1,
+        };
+        let err = desc.validate(4, 8).unwrap_err().to_string();
+        assert!(err.contains("vocab_word_offset"), "{err}");
+        desc.vocab_word_offset = 0;
+        desc.validate(4, 8).unwrap();
+
+        struct FixedRows(Vec<Vec<i32>>);
+        impl GrammarEvaluator for FixedRows {
+            fn advance_committed(&mut self, _tokens: &[u32]) -> Result<()> {
+                Ok(())
+            }
+            fn compute_speculative_masks(
+                &mut self,
+                _proposed: &[u32],
+                row_count: usize,
+                _word_offset: usize,
+                word_count: usize,
+                output: &mut [i32],
+            ) -> Result<usize> {
+                let n = row_count.min(self.0.len());
+                for r in 0..n {
+                    output[r * word_count..(r + 1) * word_count].copy_from_slice(&self.0[r]);
+                }
+                Ok(n)
+            }
+            fn into_any(self: Box<Self>) -> Box<dyn Any + Send> {
+                self
+            }
+        }
+
+        // Row 0: all -1 (unconstrained -> -1)
+        // Row 1: [1, 2, 3, 4] (constrained -> compact_base + 1)
+        // Row 2: [1, 2, 3, 4] (identical to row 1 -> aliases row 1)
+        // Row 3: [1, 2, 3, 5] (differs at last word -> compact_base + 3)
+        // Row 4: all -1 (unconstrained -> -1)
+        let mut slots: [Option<SlotEntry>; REQUEST_LANES] = std::array::from_fn(|_| None);
+        slots[0] = Some(SlotEntry {
+            generation: 1,
+            applied_commit_seq: 0,
+            evaluator: Box::new(FixedRows(vec![
+                vec![-1, -1, -1, -1],
+                vec![1, 2, 3, 4],
+                vec![1, 2, 3, 4],
+                vec![1, 2, 3, 5],
+                vec![-1, -1, -1, -1],
+            ])),
+            error: None,
+        });
+        let mut scratch = WorkerScratch::default();
+        scratch.lanes.push(ScratchLane {
+            slot: 0,
+            generation: 1,
+            row_offset: 0,
+            row_count: 5,
+            last_commit_seq: 0,
+            emitted_start: 0,
+            emitted_len: 0,
+            proposed_start: 0,
+            proposed_len: 0,
+        });
+        let mut row_mask_index = vec![-1i32; 8];
+        let mut compact_masks = vec![0i32; 8 * 4];
+        evaluate_scratch_lanes(
+            &mut scratch,
+            &mut slots,
+            &mut row_mask_index,
+            &mut compact_masks,
+            8,
+            0,
+            4,
+        );
+        assert_eq!(&row_mask_index[..5], &[-1, 1, 1, 3, -1]);
     }
 }
 

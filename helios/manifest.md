@@ -204,9 +204,12 @@ manifests; channels run only through exported cores served by `flare run`.
 `proto/runtime_core.proto`) paired with `ExecutionGraph.grammar_delivery`
 (field 17) connects captured sampling graphs to a dedicated host grammar worker
 (`flare-grammar`) so conditional vocabulary bitmasks for speculative draft
-prefixes are computed on the CPU while target layers execute on the GPU. Cores
-omitting `Execution.grammar_delivery` retain synchronous host-uploaded grammar
-masks without modification.
+prefixes are computed on the CPU while target layers execute on the GPU. Cores omitting `Execution.grammar_delivery` retain synchronous host-uploaded
+grammar masks without modification; because reasoning spans in
+grammar-constrained requests also execute under synchronous width-1 masking on
+those cores (with 1 step in flight), re-exporting with
+`Execution.grammar_delivery` is required to recover speculative decode width
+across reasoning and answer spans.
 
 Each rank's `GrammarDelivery` descriptor names:
 
@@ -222,11 +225,11 @@ Each rank's `GrammarDelivery` descriptor names:
   each packed target row to its compact mask row (`0..max_packed_rows - 1`) or
   `-1` when unconstrained.
 - `masks_buffer` (field 3): device `int32[max_packed_rows, mask_words]` storing
-  packed 32-bit little-bit-order vocabulary masks (starting at
-  `vocab_word_offset`, field 9, for sharded sampling; `0` for replicated
-  sampling). `Execution.grammar_delivery` is supported only on single-rank
-  cores; multi-rank single-host and multi-host topologies reject it at load
-  time.
+  packed 32-bit little-bit-order vocabulary masks starting at
+  `vocab_word_offset` (field 9). `Execution.grammar_delivery` is supported only
+  on single-rank cores with `vocab_word_offset = 0`; multi-rank single-host and
+  multi-host topologies and non-zero `vocab_word_offset` values are rejected at
+  load time.
 - `ready_event` (field 4): a named external CUDA event awaited inside each
   participating graph before logit masking (`ignition/components/grammar_delivery.py`).
 - `max_packed_rows` (field 5, `>= 1`), `mask_words` (field 6, `>= 1`),
